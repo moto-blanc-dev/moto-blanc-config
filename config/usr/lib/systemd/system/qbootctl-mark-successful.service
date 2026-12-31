@@ -1,0 +1,12 @@
+[Unit]
+Description=Mark active Qualcomm A/B boot slot as successful
+After=local-fs.target
+ConditionPathExists=/usr/bin/qbootctl
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/qbootctl -m
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
