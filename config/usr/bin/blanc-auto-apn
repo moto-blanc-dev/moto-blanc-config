@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
-Android-style global SIM-aware Automatic APN daemon for Linux Mobile
-(ModemManager + NetworkManager + LineageOS/AOSP global apns-conf.xml).
+Android-style global SIM-aware Automatic APN + DSDS Data Manager daemon for
+Motorola Razr Fold (blanc / SM8845):
+  - Slot 1 (Primary GW): ModemManager + NetworkManager ('Mobile Data', qmapmux0.0)
+  - Slot 2 (Secondary GW): Direct AF_QIPCRTR QMI_WDS + QMAPv5 ('qmapmux0.1', mux_id=2)
+  - Exposes System D-Bus service org.blanc.DualSimData (/org/blanc/DualSimData)
+    and live JSON state at /run/blanc-dsds-data.json so robot-linux-bridge &
+    Android IRadioConfig.setPreferredDataModem / IRadioData switch mobile data
+    cleanly between SIM 1 and SIM 2 with zero roaming data leakage.
 
 Zero hardcoded carriers or countries:
   Tier 1: Match SIM home MCC/MNC + Android MVNO attributes (gid1, spn, imsi, iccid)
@@ -9,17 +15,17 @@ Zero hardcoded carriers or countries:
           using the modem's LTE/5G Initial EPS Bearer & 3GPP profile as tiebreaker.
   Tier 2: Fallback to modem firmware's 3GPP default profile / Initial EPS Bearer
           (from Qualcomm global PDC carrier MBNs / network attach).
-  Tier 3: Fallback to NetworkManager gsm.auto-config=true (globally synced
-          mobile-broadband-provider-info).
-
-Respects manual user APN profiles: if the user creates a manual NetworkManager GSM
-connection in Plasma Mobile Settings, blanc-auto-apn backs off automatically.
+  Tier 3: Fallback to NetworkManager gsm.auto-config=true (Slot 1) or default profile (Slot 2).
 """
+import json
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 from gi.repository import Gio, GLib
@@ -27,6 +33,33 @@ from gi.repository import Gio, GLib
 APNS_XML = "/usr/share/blanc/apns-conf.xml"
 MANAGED_UUID = "7f0cda20-61f1-4e91-b40d-7ad02740dc6c"
 MANAGED_NAME = "Mobile Data"
+
+PREF_SLOT_FILE = "/var/lib/blanc/preferred-data-slot"
+DSDS_STATE_FILE = "/run/blanc-dsds-data.json"
+
+DSDS_BUS_NAME = "org.blanc.DualSimData"
+DSDS_OBJ_PATH = "/org/blanc/DualSimData"
+DSDS_IFACE = "org.blanc.DualSimData"
+DSDS_INTROSPECTION_XML = """
+<node>
+  <interface name="org.blanc.DualSimData">
+    <method name="GetState">
+      <arg type="s" name="json" direction="out"/>
+    </method>
+    <method name="SetPreferredDataSlot">
+      <arg type="i" name="slot" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="SetDataEnabled">
+      <arg type="b" name="enabled" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <signal name="StateChanged">
+      <arg type="s" name="json"/>
+    </signal>
+  </interface>
+</node>
+"""
 
 MM_BUS = "org.freedesktop.ModemManager1"
 MM_PATH = "/org/freedesktop/ModemManager1"
@@ -40,13 +73,15 @@ NM_BUS = "org.freedesktop.NetworkManager"
 NM_PATH = "/org/freedesktop/NetworkManager"
 NM_IFACE = "org.freedesktop.NetworkManager"
 
-# MMModem3gppRegistrationState: HOME=1, ROAMING=5, HOME_SMS_ONLY=6, ROAMING_SMS_ONLY=7,
-# HOME_CSFB_NOT_PREFERRED=9, ROAMING_CSFB_NOT_PREFERRED=10
 ROAMING_STATES = {5, 7, 10}
 REGISTERED_STATES = {1, 5, 6, 7, 9, 10}
-# MMBearerApnType (ModemManager-enums.h): INITIAL=1<<0, DEFAULT=1<<1, IMS=1<<2
 MM_APN_TYPE_DEFAULT = 1 << 1
 MM_APN_TYPE_IMS = 1 << 2
+
+AF_QIPCRTR = 42
+QRTR_PORT_CTRL = 0xFFFFFFFE
+SLOT2_IFACE = "qmapmux0.1"
+SLOT2_MUX_ID = 2
 
 
 def log(msg):
@@ -55,10 +90,6 @@ def log(msg):
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
-
-
-def unpack_variant(val):
-    return val.unpack() if isinstance(val, GLib.Variant) else val
 
 
 def load_android_apns(path=APNS_XML):
@@ -84,7 +115,7 @@ def mvno_matches(entry, sim):
     mtype = entry.get("mvno_type", "").strip().lower()
     mdata = entry.get("mvno_match_data", "").strip()
     if not mtype:
-        return True, False  # matches generic MNO, is_mvno=False
+        return True, False
 
     if not mdata:
         return False, True
@@ -199,8 +230,425 @@ def select_android_apn(apn_db, sim, modem_default_apns, target_type="default"):
     return pool[0]
 
 
+# =========================================================================
+# Direct AF_QIPCRTR QMI helpers for Slot 2 (Secondary GW + WDS + NAS)
+# =========================================================================
+def qrtr_discover(svc_id):
+    try:
+        s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    s.settimeout(1.0)
+    try:
+        s.sendto(struct.pack("<IIIII", 10, svc_id, 0, 0, 0), (1, QRTR_PORT_CTRL))
+        while True:
+            data, _ = s.recvfrom(4096)
+            if len(data) < 20:
+                continue
+            cmd, svc, _inst, node, port = struct.unpack("<IIIII", data[:20])
+            if cmd == 4 and svc == 0 and node == 0 and port == 0:
+                break
+            if cmd == 4 and svc == svc_id:
+                return (node, port)
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None
+
+
+def qmi_tlv(t, val):
+    return struct.pack("<BH", t, len(val)) + val
+
+
+def parse_qmi_tlvs(payload):
+    out = {}
+    off = 0
+    while off + 3 <= len(payload):
+        t, l = struct.unpack("<BH", payload[off:off + 3])
+        if off + 3 + l > len(payload):
+            break
+        out[t] = payload[off + 3:off + 3 + l]
+        off += 3 + l
+    return out
+
+
+def qmi_call(sock, dst, tx, mid, tlvs=b"", timeout_s=4.0):
+    try:
+        sock.sendto(struct.pack("<BHHH", 0x00, tx, mid, len(tlvs)) + tlvs, dst)
+    except OSError:
+        return None, {}
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        sock.settimeout(max(0.1, deadline - time.monotonic()))
+        try:
+            data, _ = sock.recvfrom(4096)
+        except OSError:
+            return None, {}
+        if len(data) < 7:
+            continue
+        ctrl, rtx, rmid, plen = struct.unpack("<BHHH", data[:7])
+        if ctrl == 0x02 and rtx == tx and rmid == mid:
+            out = parse_qmi_tlvs(data[7:7 + plen])
+            res = struct.unpack("<HH", out[0x02]) if 0x02 in out and len(out[0x02]) == 4 else None
+            return res, out
+    return None, {}
+
+
+def decode_bcd_iccid(raw):
+    out = []
+    for b in raw:
+        lo = b & 0x0F
+        hi = (b >> 4) & 0x0F
+        if lo <= 9:
+            out.append(str(lo))
+        if hi <= 9:
+            out.append(str(hi))
+    return "".join(out)
+
+
+def decode_ef_imsi(raw):
+    if len(raw) < 2:
+        return ""
+    nlen = raw[0]
+    if nlen < 1 or 1 + nlen > len(raw):
+        nlen = len(raw) - 1
+    out = []
+    first = (raw[1] >> 4) & 0x0F
+    if first <= 9:
+        out.append(str(first))
+    for b in raw[2:1 + nlen]:
+        lo = b & 0x0F
+        hi = (b >> 4) & 0x0F
+        if lo <= 9:
+            out.append(str(lo))
+        if hi <= 9:
+            out.append(str(hi))
+    return "".join(out)
+
+
+def decode_ef_spn(raw):
+    if len(raw) < 2:
+        return ""
+    body = raw[1:].rstrip(b"\xff")
+    if not body:
+        return ""
+    if body[0] == 0x80:
+        return body[1:].decode("utf-16-be", "ignore").rstrip("\uffff\x00").strip()
+    return body.decode("ascii", "ignore").strip()
+
+
+def query_slot2_sim_and_nas():
+    """Read Slot 2 (Secondary GW) SIM identity + NAS registration + WDS default APN."""
+    sim = {"imsi": "", "iccid": "", "operator_id": "", "operator_name": "", "gid1": ""}
+    registered = False
+    roaming = False
+    modem_apns = []
+
+    uim_dst = qrtr_discover(11)
+    if uim_dst:
+        s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+        try:
+            def read_ef(tx, fid, path):
+                t1 = qmi_tlv(0x01, struct.pack("<BB", 2, 0))  # SECONDARY_GW_PROVISIONING
+                t2 = qmi_tlv(0x02, struct.pack("<HB", fid, len(path)) + path)
+                t3 = qmi_tlv(0x03, struct.pack("<HH", 0, 0))
+                r, t = qmi_call(s, uim_dst, tx, 0x0020, t1 + t2 + t3, 2.0)
+                if r == (0, 0) and 0x11 in t and len(t[0x11]) >= 2:
+                    cnt = struct.unpack("<H", t[0x11][:2])[0]
+                    return t[0x11][2:2 + cnt]
+                return b""
+
+            raw_iccid = read_ef(1, 0x2FE2, b"\x00\x3F")
+            raw_imsi = read_ef(2, 0x6F07, b"\x00\x3F\xFF\x7F")
+            raw_spn = read_ef(3, 0x6F46, b"\x00\x3F\xFF\x7F")
+            raw_ad = read_ef(4, 0x6FAD, b"\x00\x3F\xFF\x7F")
+            raw_gid1 = read_ef(5, 0x6F3E, b"\x00\x3F\xFF\x7F")
+
+            sim["iccid"] = decode_bcd_iccid(raw_iccid)
+            sim["imsi"] = decode_ef_imsi(raw_imsi)
+            sim["operator_name"] = decode_ef_spn(raw_spn)
+            mnc_len = (raw_ad[3] & 0x0F) if len(raw_ad) >= 4 and (raw_ad[3] & 0x0F) in (2, 3) else 2
+            if len(sim["imsi"]) >= 3 + mnc_len:
+                sim["operator_id"] = sim["imsi"][:3 + mnc_len]
+            if raw_gid1 and not all(b == 0xFF for b in raw_gid1):
+                sim["gid1"] = raw_gid1.hex().upper()
+        finally:
+            s.close()
+
+    nas_dst = qrtr_discover(3)
+    if nas_dst:
+        s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+        try:
+            r_bind, _ = qmi_call(s, nas_dst, 1, 0x0045, qmi_tlv(0x01, struct.pack("<B", 1)), 2.0)
+            if r_bind == (0, 0):
+                r_ss, t_ss = qmi_call(s, nas_dst, 2, 0x0024, b"", 2.0)
+                if r_ss == (0, 0) and 0x01 in t_ss and len(t_ss[0x01]) >= 3:
+                    registered = (t_ss[0x01][0] == 1)
+                r_si, t_si = qmi_call(s, nas_dst, 3, 0x004D, b"", 2.0)
+                if r_si == (0, 0):
+                    # Check LTE sysinfo TLV 0x19 roam flag (offset 4=roam_valid, 5=roam_status: 0=off/home, 1=on/roam)
+                    if 0x19 in t_si and len(t_si[0x19]) >= 6 and t_si[0x19][4]:
+                        roaming = (t_si[0x19][5] != 0)
+                    elif 0x18 in t_si and len(t_si[0x18]) >= 6 and t_si[0x18][4]:
+                        roaming = (t_si[0x18][5] != 0)
+                    elif 0x17 in t_si and len(t_si[0x17]) >= 6 and t_si[0x17][4]:
+                        roaming = (t_si[0x17][5] != 0)
+        finally:
+            s.close()
+
+    wds_dst = qrtr_discover(1)
+    if wds_dst:
+        s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+        try:
+            r_bind, _ = qmi_call(s, wds_dst, 1, 0x00AF, qmi_tlv(0x01, struct.pack("<I", 2)), 2.0)
+            if r_bind == (0, 0):
+                r_def, t_def = qmi_call(s, wds_dst, 2, 0x0049, qmi_tlv(0x01, struct.pack("<BB", 0, 0)), 2.0)
+                if r_def == (0, 0) and 0x01 in t_def and len(t_def[0x01]) >= 1:
+                    pidx = t_def[0x01][0]
+                    r_p, t_p = qmi_call(s, wds_dst, 3, 0x002B, qmi_tlv(0x01, struct.pack("<BB", 0, pidx)), 2.0)
+                    if r_p == (0, 0) and 0x14 in t_p:
+                        apn = t_p[0x14].decode("utf-8", "ignore").strip()
+                        if apn:
+                            modem_apns.append(apn)
+        finally:
+            s.close()
+
+    return sim, registered, roaming, modem_apns
+
+
+def format_ipv4_le_u32(val):
+    return f"{(val >> 24) & 255}.{(val >> 16) & 255}.{(val >> 8) & 255}.{val & 255}"
+
+
+class Slot2WdsBearer:
+    """Manages Slot 2 (Secondary GW) cellular data bearer on qmapmux0.1 (mux_id=2)."""
+
+    def __init__(self, on_change_cb):
+        self.on_change_cb = on_change_cb
+        self.sock = None
+        self.wds_dst = None
+        self.tx = 1
+        self.pdh = None
+        self.watch_id = 0
+        self.connected = False
+        self.apn = ""
+        self.ipv4 = ""
+        self.prefix = 0
+        self.gateway = ""
+        self.dns1 = ""
+        self.dns2 = ""
+        self.mtu = 1500
+
+    def _next_tx(self):
+        self.tx = (self.tx % 65000) + 1
+        return self.tx
+
+    def is_healthy(self):
+        if not self.connected or self.sock is None or self.pdh is None or not self.ipv4:
+            return False
+        chk = run(["ip", "-4", "addr", "show", "dev", SLOT2_IFACE])
+        return chk.returncode == 0 and self.ipv4 in chk.stdout
+
+    def disconnect(self, notify=True):
+        was_connected = self.connected
+        if self.watch_id:
+            GLib.source_remove(self.watch_id)
+            self.watch_id = 0
+        if self.sock is not None and self.wds_dst is not None and self.pdh is not None:
+            try:
+                qmi_call(self.sock, self.wds_dst, self._next_tx(), 0x0021,
+                         qmi_tlv(0x01, struct.pack("<I", self.pdh)), 2.0)
+            except Exception:
+                pass
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+        self.sock = None
+        self.wds_dst = None
+        self.pdh = None
+        self.connected = False
+        self.apn = ""
+        self.ipv4 = ""
+        self.prefix = 0
+        self.gateway = ""
+        self.dns1 = ""
+        self.dns2 = ""
+        self.mtu = 1500
+
+        run(["ip", "route", "del", "default", "dev", SLOT2_IFACE])
+        run(["ip", "link", "del", SLOT2_IFACE])
+        if was_connected:
+            log(f"Disconnected Slot 2 data bearer ({SLOT2_IFACE})")
+        if notify and was_connected:
+            self.on_change_cb()
+
+    def _on_wds_readable(self, _source, _cond):
+        if self.sock is None:
+            self.watch_id = 0
+            return GLib.SOURCE_REMOVE
+        try:
+            data, _ = self.sock.recvfrom(4096)
+        except OSError:
+            return GLib.SOURCE_CONTINUE
+        if len(data) < 7:
+            return GLib.SOURCE_CONTINUE
+        ctrl, _tx, mid, plen = struct.unpack("<BHHH", data[:7])
+        # QMI_WDS_PKT_SRVC_STATUS_IND = 0x0022
+        if ctrl == 0x04 and mid == 0x0022:
+            tlvs = parse_qmi_tlvs(data[7:7 + plen])
+            if 0x01 in tlvs and len(tlvs[0x01]) >= 1:
+                conn_status = tlvs[0x01][0]
+                if conn_status == 1:  # DISCONNECTED
+                    log("Slot 2 WDS packet service disconnected by network; tearing down")
+                    self.disconnect(notify=True)
+                    return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def connect(self, apn_spec):
+        apn = (apn_spec.get("apn", "") or "").strip()
+        user = (apn_spec.get("user", "") or "").strip()
+        password = (apn_spec.get("password", "") or "").strip()
+        authtype = (apn_spec.get("authtype", "") or "").strip()
+
+        if self.is_healthy() and self.apn.lower() == apn.lower():
+            return True
+
+        self.disconnect(notify=False)
+
+        wds_dst = qrtr_discover(1)
+        if not wds_dst:
+            log("Slot 2 connect failed: QMI WDS service unavailable")
+            return False
+
+        run(["ip", "link", "set", "rmnet_ipa0", "up"])
+        run(["ip", "link", "del", SLOT2_IFACE])
+        r_add = run([
+            "ip", "link", "add", SLOT2_IFACE, "link", "rmnet_ipa0",
+            "type", "rmnet", "mux_id", str(SLOT2_MUX_ID),
+            "ingress-deaggregation", "on",
+            "ingress-mapv5-checksum", "on",
+            "egress-mapv5-checksum", "on",
+        ])
+        if r_add.returncode != 0:
+            log(f"Failed creating {SLOT2_IFACE}: {r_add.stderr.strip()}")
+            return False
+        run(["ip", "link", "set", SLOT2_IFACE, "up"])
+
+        s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+        self.sock = s
+        self.wds_dst = wds_dst
+
+        # 1. Bind QMAP mux_id=2 on IPA EMBEDDED endpoint (4, 1)
+        r_mux, _ = qmi_call(
+            s, wds_dst, self._next_tx(), 0x00A2,
+            qmi_tlv(0x10, struct.pack("<II", 4, 1))
+            + qmi_tlv(0x11, struct.pack("<B", SLOT2_MUX_ID))
+            + qmi_tlv(0x13, struct.pack("<I", 1)),
+            3.0,
+        )
+        if r_mux != (0, 0):
+            log(f"Slot 2 WDS bind_mux_data_port failed: {r_mux}")
+            self.disconnect(notify=False)
+            return False
+
+        # 2. Bind Secondary subscription (2)
+        r_sub, _ = qmi_call(s, wds_dst, self._next_tx(), 0x00AF,
+                            qmi_tlv(0x01, struct.pack("<I", 2)), 3.0)
+        if r_sub != (0, 0):
+            log(f"Slot 2 WDS bind_subscription(2) failed: {r_sub}")
+            self.disconnect(notify=False)
+            return False
+
+        # 3. IPv4 family preference
+        qmi_call(s, wds_dst, self._next_tx(), 0x004D,
+                 qmi_tlv(0x01, struct.pack("<B", 4)), 3.0)
+
+        # 4. Start network
+        start_tlvs = b""
+        if apn:
+            start_tlvs += qmi_tlv(0x14, apn.encode("utf-8"))
+        if user:
+            start_tlvs += qmi_tlv(0x17, user.encode("utf-8"))
+        if password:
+            start_tlvs += qmi_tlv(0x18, password.encode("utf-8"))
+        if authtype in ("1", "2", "3"):
+            auth_mask = {"1": 1, "2": 2, "3": 3}[authtype]
+            start_tlvs += qmi_tlv(0x16, struct.pack("<B", auth_mask))
+        # Request IPv4 (TLV 0x19 = 4)
+        start_tlvs += qmi_tlv(0x19, struct.pack("<B", 4))
+
+        r_start, t_start = qmi_call(s, wds_dst, self._next_tx(), 0x0020, start_tlvs, 10.0)
+        if r_start != (0, 0) or 0x01 not in t_start or len(t_start[0x01]) < 4:
+            log(f"Slot 2 WDS start_network(apn={apn!r}) failed: {r_start}")
+            self.disconnect(notify=False)
+            return False
+
+        self.pdh = struct.unpack("<I", t_start[0x01][:4])[0]
+
+        # 5. Get current IPv4/DNS/MTU settings
+        r_cfg, t_cfg = qmi_call(s, wds_dst, self._next_tx(), 0x002D,
+                                qmi_tlv(0x10, struct.pack("<I", 0x00003FF3)), 4.0)
+        if r_cfg != (0, 0) or 0x1E not in t_cfg or len(t_cfg[0x1E]) != 4:
+            log(f"Slot 2 WDS get_current_settings failed: {r_cfg}")
+            self.disconnect(notify=False)
+            return False
+
+        u_ip = struct.unpack("<I", t_cfg[0x1E])[0]
+        self.ipv4 = format_ipv4_le_u32(u_ip)
+        if 0x21 in t_cfg and len(t_cfg[0x21]) == 4:
+            u_mask = struct.unpack("<I", t_cfg[0x21])[0]
+            self.prefix = bin(u_mask).count("1")
+        else:
+            self.prefix = 32
+        if 0x20 in t_cfg and len(t_cfg[0x20]) == 4:
+            self.gateway = format_ipv4_le_u32(struct.unpack("<I", t_cfg[0x20])[0])
+        if 0x15 in t_cfg and len(t_cfg[0x15]) == 4:
+            self.dns1 = format_ipv4_le_u32(struct.unpack("<I", t_cfg[0x15])[0])
+        if 0x16 in t_cfg and len(t_cfg[0x16]) == 4:
+            self.dns2 = format_ipv4_le_u32(struct.unpack("<I", t_cfg[0x16])[0])
+        if 0x29 in t_cfg and len(t_cfg[0x29]) == 4:
+            self.mtu = struct.unpack("<I", t_cfg[0x29])[0] or 1430
+        else:
+            self.mtu = 1430
+        self.apn = apn
+
+        run(["ip", "link", "set", SLOT2_IFACE, "mtu", str(self.mtu)])
+        run(["ip", "addr", "flush", "dev", SLOT2_IFACE])
+        run(["ip", "addr", "add", f"{self.ipv4}/{self.prefix}", "dev", SLOT2_IFACE])
+        run(["ip", "route", "replace", "default", "dev", SLOT2_IFACE, "src", self.ipv4, "metric", "700"])
+        dns_list = [d for d in (self.dns1, self.dns2) if d]
+        if dns_list:
+            run(["resolvectl", "dns", SLOT2_IFACE] + dns_list)
+            run(["resolvectl", "domain", SLOT2_IFACE, "~."])
+
+        self.connected = True
+        s.setblocking(False)
+        self.watch_id = GLib.io_add_watch(s.fileno(), GLib.IOCondition.IN, self._on_wds_readable)
+        log(f"Connected Slot 2 data bearer on {SLOT2_IFACE}: apn='{self.apn}' ip={self.ipv4}/{self.prefix} gw={self.gateway} dns={dns_list} mtu={self.mtu}")
+        self.on_change_cb()
+        return True
+
+    def state_dict(self):
+        return {
+            "slot2Connected": self.connected,
+            "slot2Interface": SLOT2_IFACE if self.connected else "",
+            "slot2Apn": self.apn if self.connected else "",
+            "slot2Ipv4": self.ipv4 if self.connected else "",
+            "slot2Prefix": self.prefix if self.connected else 0,
+            "slot2Gateway": self.gateway if self.connected else "",
+            "slot2Dns1": self.dns1 if self.connected else "",
+            "slot2Dns2": self.dns2 if self.connected else "",
+            "slot2Mtu": self.mtu if self.connected else 1500,
+        }
+
+
+# =========================================================================
+# NetworkManager helpers for Slot 1 (Primary GW)
+# =========================================================================
 def get_nm_gsm_connections():
-    """Return list of dicts describing all NetworkManager GSM connections."""
     res = run(["nmcli", "-t", "-f", "UUID,TYPE,NAME", "connection", "show"])
     conns = []
     for line in res.stdout.splitlines():
@@ -219,7 +667,6 @@ def get_nm_gsm_connections():
 
 
 def has_user_manual_gsm_conn(conns, sim):
-    """Return True if the user manually configured a non-managed GSM APN for this SIM."""
     iccid = sim.get("iccid", "")
     sim_op = sim.get("operator_id", "")
     for c in conns:
@@ -238,8 +685,21 @@ def has_user_manual_gsm_conn(conns, sim):
     return None
 
 
+def pause_slot1_nm_connection():
+    """Ensure Slot 1 NM connection stays down while Slot 2 is the preferred data SIM."""
+    conns = get_nm_gsm_connections()
+    managed = next((c for c in conns if c["uuid"] == MANAGED_UUID), None)
+    if managed is not None:
+        if managed["props"].get("connection.autoconnect", "yes") == "yes":
+            run(["nmcli", "connection", "modify", MANAGED_UUID, "connection.autoconnect", "no"])
+    active = run(["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"]).stdout.splitlines()
+    for c in conns:
+        if c["uuid"] in active:
+            log(f"Deactivating Slot 1 NM connection '{c['name']}' (preferred data SIM is Slot 2)")
+            run(["nmcli", "connection", "down", c["uuid"]])
+
+
 def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=False):
-    """Upsert managed NetworkManager GSM connection cleanly if changed."""
     conns = get_nm_gsm_connections()
     manual = has_user_manual_gsm_conn(conns, sim)
     if manual:
@@ -259,7 +719,6 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
 
     ip4_method = "disabled" if proto == "IPV6" else "auto"
     ip6_method = "disabled" if proto == "IP" else "auto"
-    # Never disable IPv4 when roaming unless explicitly required by network; dual-stack auto is safest on Linux
     if is_roaming and proto == "IPV6":
         ip4_method = "auto"
 
@@ -299,7 +758,6 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
             run(["nmcli", "--wait", "10", "connection", "up", MANAGED_UUID])
         return
 
-    # Check whether anything actually needs to change
     p = managed["props"]
     cur_apn = p.get("gsm.apn", "")
     cur_user = p.get("gsm.username", "")
@@ -310,9 +768,8 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
     cur_retries = p.get("connection.autoconnect-retries", "")
     cur_m4 = p.get("ipv4.route-metric", "")
     cur_m6 = p.get("ipv6.route-metric", "")
-    autoconnect = p.get("connection.autoconnect", "yes") == "yes"
+    cur_autoconn = p.get("connection.autoconnect", "yes")
 
-    # Keep auth flags clean: 1=PAP (refuse-chap), 2=CHAP (refuse-pap), else default
     refuse_chap = "yes" if authtype == "1" else ""
     refuse_pap = "yes" if authtype == "2" else ""
     cur_rchap = p.get("ppp.refuse-chap", "")
@@ -328,6 +785,7 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
         or cur_retries != "0"
         or cur_m4 != "700"
         or cur_m6 != "700"
+        or cur_autoconn != "yes"
         or (refuse_chap and cur_rchap != refuse_chap)
         or (refuse_pap and cur_rpap != refuse_pap)
     )
@@ -335,7 +793,7 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
     is_active = managed["uuid"] in active
 
     if not changed:
-        if wwan_enabled and modem_registered and autoconnect and not is_active:
+        if wwan_enabled and modem_registered and not is_active:
             log(f"WWAN enabled and modem registered while '{managed['name']}' inactive; activating")
             run(["nmcli", "--wait", "10", "connection", "up", managed["uuid"]])
         else:
@@ -345,6 +803,7 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
     log(f"Updating '{managed['name']}': SIM {sim_op} ({sim.get('operator_name', '')}) -> apn='{apn or '<auto>'}' proto={proto} (roaming={is_roaming})")
     mod = [
         "nmcli", "connection", "modify", managed["uuid"],
+        "connection.autoconnect", "yes",
         "connection.autoconnect-retries", "0",
         "gsm.auto-config", auto_cfg,
         "gsm.apn", apn,
@@ -366,14 +825,13 @@ def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=
         log(f"nmcli modify failed: {res.stderr.strip()}")
         return
 
-    # Never call `nmcli con up` while WWAN is disabled (airplane mode / data off)
     if not wwan_enabled:
         return
     if is_active:
         run(["nmcli", "connection", "down", managed["uuid"]])
         if modem_registered:
             run(["nmcli", "--wait", "10", "connection", "up", managed["uuid"]])
-    elif autoconnect and modem_registered:
+    elif modem_registered:
         run(["nmcli", "--wait", "10", "connection", "up", managed["uuid"]])
 
 
@@ -398,6 +856,119 @@ class BlancAutoApn:
         self.apn_db = load_android_apns()
         self.last_sig = None
         self.pending_timer = 0
+        self.preferred_data_slot = self._load_pref_slot()
+        self.slot2_bearer = Slot2WdsBearer(self._on_dsds_state_changed)
+        self.dbus_reg_id = 0
+        self.dbus_name_id = 0
+        self._register_dbus()
+        self._write_dsds_state_file()
+        GLib.timeout_add_seconds(12, self._periodic_slot2_check)
+
+    def _load_pref_slot(self):
+        try:
+            v = int(open(PREF_SLOT_FILE).read().strip())
+            return 1 if v == 1 else 0
+        except Exception:
+            return 0
+
+    def _save_pref_slot(self, slot):
+        try:
+            os.makedirs(os.path.dirname(PREF_SLOT_FILE), exist_ok=True)
+            tmp = PREF_SLOT_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(f"{slot}\n")
+            os.replace(tmp, PREF_SLOT_FILE)
+        except OSError as e:
+            log(f"Failed persisting preferred data slot: {e}")
+
+    def _build_state_json(self):
+        d = {
+            "preferredDataSlot": self.preferred_data_slot,
+            "wwanEnabled": self._is_wwan_enabled(),
+        }
+        d.update(self.slot2_bearer.state_dict())
+        return json.dumps(d, separators=(",", ":"))
+
+    def _write_dsds_state_file(self):
+        js = self._build_state_json()
+        try:
+            tmp = DSDS_STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(js + "\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, DSDS_STATE_FILE)
+        except OSError:
+            pass
+        return js
+
+    def _on_dsds_state_changed(self):
+        js = self._write_dsds_state_file()
+        try:
+            self.bus.emit_signal(
+                None, DSDS_OBJ_PATH, DSDS_IFACE, "StateChanged",
+                GLib.Variant("(s)", (js,)),
+            )
+        except GLib.Error:
+            pass
+
+    def _register_dbus(self):
+        node_info = Gio.DBusNodeInfo.new_for_xml(DSDS_INTROSPECTION_XML)
+        self.dbus_reg_id = self.bus.register_object(
+            DSDS_OBJ_PATH,
+            node_info.interfaces[0],
+            self._handle_dbus_call,
+            None,
+            None,
+        )
+        self.dbus_name_id = Gio.bus_own_name_on_connection(
+            self.bus, DSDS_BUS_NAME, Gio.BusNameOwnerFlags.REPLACE, None, None
+        )
+
+    def _handle_dbus_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        if method == "GetState":
+            invocation.return_value(GLib.Variant("(s)", (self._write_dsds_state_file(),)))
+            return
+        if method == "SetPreferredDataSlot":
+            slot = int(params.unpack()[0])
+            if slot not in (0, 1):
+                invocation.return_value(GLib.Variant("(b)", (False,)))
+                return
+            changed = (slot != self.preferred_data_slot)
+            self.preferred_data_slot = slot
+            self._save_pref_slot(slot)
+            if changed:
+                log(f"Preferred data SIM switched -> Slot {slot + 1}")
+                self.last_sig = None
+            # Reconcile immediately so callers see updated bearer state promptly.
+            self._do_sync()
+            self._on_dsds_state_changed()
+            invocation.return_value(GLib.Variant("(b)", (True,)))
+            return
+        if method == "SetDataEnabled":
+            en = bool(params.unpack()[0])
+            try:
+                self.bus.call_sync(
+                    NM_BUS, NM_PATH, "org.freedesktop.DBus.Properties", "Set",
+                    GLib.Variant("(ssv)", (NM_IFACE, "WwanEnabled", GLib.Variant("b", en))),
+                    None, Gio.DBusCallFlags.NONE, 3000, None,
+                )
+            except GLib.Error:
+                pass
+            self.last_sig = None
+            self._do_sync()
+            self._on_dsds_state_changed()
+            invocation.return_value(GLib.Variant("(b)", (True,)))
+            return
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def _periodic_slot2_check(self):
+        if self.preferred_data_slot == 1:
+            wwan_enabled = self._is_wwan_enabled()
+            if wwan_enabled and not self.slot2_bearer.is_healthy():
+                self.schedule_sync(200)
+            elif not wwan_enabled and self.slot2_bearer.connected:
+                self.slot2_bearer.disconnect(notify=True)
+        return GLib.SOURCE_CONTINUE
 
     def schedule_sync(self, delay_ms=1000):
         if self.pending_timer:
@@ -455,9 +1026,59 @@ class BlancAutoApn:
         except GLib.Error:
             return True
 
+    def _sync_slot2(self, wwan_enabled):
+        pause_slot1_nm_connection()
+        if not wwan_enabled:
+            self.slot2_bearer.disconnect(notify=True)
+            self._write_dsds_state_file()
+            return
+
+        if self.slot2_bearer.is_healthy():
+            self._write_dsds_state_file()
+            return
+
+        sim2, registered, roaming, modem_apns = query_slot2_sim_and_nas()
+        if not sim2.get("imsi") and not sim2.get("iccid"):
+            log("Preferred data SIM is Slot 2, but Slot 2 SIM is absent; falling back to inactive")
+            self.slot2_bearer.disconnect(notify=True)
+            self._write_dsds_state_file()
+            return
+        if not registered:
+            log("Slot 2 not yet registered on network; retrying in 2s")
+            self._write_dsds_state_file()
+            self.schedule_sync(2000)
+            return
+
+        chosen = select_android_apn(self.apn_db, sim2, modem_apns, target_type="default")
+        source = "android-apns-conf"
+        if not chosen and modem_apns:
+            chosen = {"apn": modem_apns[0], "protocol": "IPV4V6", "roaming_protocol": "IPV4V6"}
+            source = "modem-3gpp-profile"
+        if not chosen:
+            chosen = {"apn": "", "protocol": "IPV4V6", "roaming_protocol": "IPV4V6"}
+            source = "default-profile"
+
+        log(
+            f"Slot 2 SIM home={sim2.get('operator_id') or sim2.get('imsi', '')[:5]} "
+            f"('{sim2.get('operator_name', '')}') roaming={roaming} modem_apns={modem_apns} -> "
+            f"selected apn='{chosen.get('apn', '')}' via {source}"
+        )
+        self.slot2_bearer.connect(chosen)
+        self._write_dsds_state_file()
+
     def _do_sync(self):
         self.pending_timer = 0
         wwan_enabled = self._is_wwan_enabled()
+
+        if self.preferred_data_slot == 1:
+            self._sync_slot2(wwan_enabled)
+            return GLib.SOURCE_REMOVE
+
+        # Preferred data SIM is Slot 1 -> tear down Slot 2 bearer if active
+        if self.slot2_bearer.connected:
+            self.slot2_bearer.disconnect(notify=True)
+        self._write_dsds_state_file()
+
         try:
             objs = self.bus.call_sync(
                 MM_BUS, MM_PATH, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
@@ -500,8 +1121,8 @@ class BlancAutoApn:
             is_connected = (modem_state == 11)
             visited_op = str(m3gpp.get("OperatorCode", "")).strip()
 
-            sig = (mpath, iccid, imsi, op_id, op_name, gid1, is_roaming,
-                   wwan_enabled, modem_registered, is_connected)
+            sig = (self.preferred_data_slot, mpath, iccid, imsi, op_id, op_name, gid1,
+                   is_roaming, wwan_enabled, modem_registered, is_connected)
             if sig == self.last_sig:
                 continue
 
@@ -518,20 +1139,17 @@ class BlancAutoApn:
             if init_apn and init_apn not in modem_def_apns:
                 modem_def_apns.insert(0, init_apn)
 
-            # Tier 1: Global Android apns-conf.xml (home SIM MCC/MNC + MVNO)
             chosen = select_android_apn(self.apn_db, sim, modem_def_apns, target_type="default")
             source = "android-apns-conf"
             if not chosen and modem_def_apns:
-                # Tier 2: Modem firmware 3GPP default profile / Initial EPS Bearer
                 chosen = {"apn": modem_def_apns[0], "protocol": "IPV4V6", "roaming_protocol": "IPV4V6"}
                 source = "modem-3gpp-profile"
             if not chosen:
-                # Tier 3: NetworkManager built-in gsm.auto-config=true
                 chosen = {"apn": "", "protocol": "IPV4V6", "roaming_protocol": "IPV4V6"}
                 source = "nm-auto-config"
 
             log(
-                f"SIM home={op_id or imsi[:5]} ('{op_name}') visited={visited_op or '-'} "
+                f"Slot 1 SIM home={op_id or imsi[:5]} ('{op_name}') visited={visited_op or '-'} "
                 f"roaming={is_roaming} wwan={wwan_enabled} reg={modem_registered} "
                 f"state={modem_state} modem_apns={modem_def_apns} -> "
                 f"selected apn='{chosen.get('apn', '')}' via {source} "
@@ -549,16 +1167,24 @@ class BlancAutoApn:
         return GLib.SOURCE_REMOVE
 
     def on_dbus_event(self, *_args):
-        self.schedule_sync(800)
+        if self.preferred_data_slot == 0:
+            self.schedule_sync(800)
 
     def on_nm_props_changed(self, _conn, _sender, _path, _iface, _sig, params):
         try:
             iface, changed, _inv = params.unpack()
             if iface == NM_IFACE and "WwanEnabled" in changed:
                 self.last_sig = None
-                self.schedule_sync(500)
+                self.schedule_sync(300)
         except Exception:
             self.schedule_sync(800)
+
+    def shutdown(self):
+        self.slot2_bearer.disconnect(notify=False)
+        if self.dbus_name_id:
+            Gio.bus_unown_name(self.dbus_name_id)
+        if self.dbus_reg_id:
+            self.bus.unregister_object(self.dbus_reg_id)
 
 
 def main():
@@ -586,6 +1212,7 @@ def main():
     loop = GLib.MainLoop()
 
     def quit_loop(*_):
+        svc.shutdown()
         loop.quit()
         return GLib.SOURCE_REMOVE
 
@@ -597,7 +1224,7 @@ def main():
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_loop)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_loop)
 
-    log("Started global Android-style auto-APN daemon")
+    log("Started global Android-style DSDS auto-APN & data manager daemon")
     loop.run()
     return 0
 

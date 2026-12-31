@@ -2,13 +2,21 @@
 """
 Motorola Razr Fold (blanc / SM8845) early modem setup before ModemManager:
   1. Wait for QMI UIM (11) and NAS (3) services on QRTR node 0.
-  2. Activate Primary GW USIM provisioning session on the present SIM slot.
-  3. Set DMS online mode and 5G-preferred RAT order (5gnr|lte|umts|gsm).
+  2. Activate Primary GW and Secondary GW USIM provisioning sessions for DSDS
+     (single-SIM in slot 1 or slot 2 automatically uses Primary GW).
+  3. Set DMS online mode and 5G-preferred RAT order (5gnr|lte|umts|gsm) on
+     active subscriptions.
   4. Ensure a 3GPP 'ims' IPv4v6 profile exists for 81voltd VoLTE/VoNR bring-up.
 """
 import re
+import socket
+import struct
 import subprocess
 import time
+
+
+AF_QIPCRTR = 42
+QRTR_PORT_CTRL = 0xFFFFFFFE
 
 
 def run(cmd, check=False):
@@ -17,6 +25,118 @@ def run(cmd, check=False):
 
 def log(msg):
     print(f"[blanc-modem-setup] {msg}", flush=True)
+
+
+def parse_card_status(uim_text):
+    """Return (primary_slot, secondary_slot, {slot_str: usim_aid_str})."""
+    primary_slot = None
+    secondary_slot = None
+    m_pri = re.search(r"Primary GW:\s*slot\s*'(\d+)'", uim_text)
+    if m_pri:
+        primary_slot = m_pri.group(1)
+    m_sec = re.search(r"Secondary GW:\s*slot\s*'(\d+)'", uim_text)
+    if m_sec:
+        secondary_slot = m_sec.group(1)
+
+    usim_slots = {}
+    slot = None
+    present = False
+    in_usim = False
+    lines = uim_text.splitlines()
+    for i, line in enumerate(lines):
+        m = re.search(r"Slot \[(\d+)\]:", line)
+        if m:
+            slot = m.group(1)
+            present = False
+            in_usim = False
+        elif "Card state: 'present'" in line:
+            present = True
+        elif present and "Application type:" in line:
+            in_usim = "usim" in line.lower()
+        elif in_usim and "Application ID:" in line and i + 1 < len(lines):
+            aid = lines[i + 1].strip()
+            if slot and slot not in usim_slots and re.fullmatch(r"[0-9A-Fa-f:]+", aid):
+                usim_slots[slot] = aid
+                in_usim = False
+    return primary_slot, secondary_slot, usim_slots
+
+
+def qrtr_discover(svc_id):
+    try:
+        s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    s.settimeout(1.0)
+    try:
+        s.sendto(struct.pack("<IIIII", 10, svc_id, 0, 0, 0), (1, QRTR_PORT_CTRL))
+        while True:
+            data, _ = s.recvfrom(4096)
+            if len(data) < 20:
+                continue
+            cmd, svc, _inst, node, port = struct.unpack("<IIIII", data[:20])
+            if cmd == 4 and svc == 0 and node == 0 and port == 0:
+                break
+            if cmd == 4 and svc == svc_id:
+                return (node, port)
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None
+
+
+def qmi_tlv(t, val):
+    return struct.pack("<BH", t, len(val)) + val
+
+
+def qmi_call(sock, dst, tx, mid, tlvs=b""):
+    sock.sendto(struct.pack("<BHHH", 0x00, tx, mid, len(tlvs)) + tlvs, dst)
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        sock.settimeout(max(0.1, deadline - time.time()))
+        try:
+            data, _ = sock.recvfrom(4096)
+        except OSError:
+            return None, {}
+        if len(data) < 7:
+            continue
+        ctrl, rtx, rmid, plen = struct.unpack("<BHHH", data[:7])
+        if ctrl == 0x02 and rtx == tx and rmid == mid:
+            out = {}
+            payload = data[7:7 + plen]
+            off = 0
+            while off + 3 <= len(payload):
+                t, l = struct.unpack("<BH", payload[off:off + 3])
+                out[t] = payload[off + 3:off + 3 + l]
+                off += 3 + l
+            res = struct.unpack("<HH", out[0x02]) if 0x02 in out and len(out[0x02]) == 4 else None
+            return res, out
+    return None, {}
+
+
+def ensure_secondary_5g_pref():
+    """Ensure 5G-preferred mode on Secondary NAS subscription (QMI_NAS 0x0045 sub=1)."""
+    nas_dst = qrtr_discover(3)
+    if not nas_dst:
+        return
+    s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+    try:
+        res, _ = qmi_call(s, nas_dst, 1, 0x0045, qmi_tlv(0x01, struct.pack("<B", 1)))
+        if res != (0, 0):
+            return
+        res_get, tlvs = qmi_call(s, nas_dst, 2, 0x0034)
+        mode_pref = struct.unpack("<H", tlvs[0x11])[0] if (res_get == (0, 0) and 0x11 in tlvs and len(tlvs[0x11]) == 2) else 0
+        # Bit 6 (0x0040) = NR5G, Bit 4 (0x0010) = LTE, Bit 3 (0x0008) = UMTS, Bit 2 (0x0004) = GSM => 0x005C
+        if (mode_pref & 0x0040) == 0:
+            log("Setting 5G-preferred RAT mode (5gnr|lte|umts|gsm) on Secondary subscription")
+            # QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE (0x0033): TLV 0x11 mode_pref=0x005C, TLV 0x17 change_duration=1 (permanent)
+            qmi_call(s, nas_dst, 3, 0x0033,
+                     qmi_tlv(0x11, struct.pack("<H", 0x005C)) +
+                     qmi_tlv(0x17, struct.pack("<B", 1)))
+        else:
+            log(f"Secondary subscription 5G-preferred RAT already active (mode_pref=0x{mode_pref:04x})")
+    finally:
+        s.close()
 
 
 # 1. Wait for QMI UIM (11) and NAS (3) on QRTR node 0
@@ -29,47 +149,63 @@ for _ in range(60):
         break
     time.sleep(0.5)
 
-# 2. Wait for SIM card status to settle and activate Primary GW provisioning session if needed
-for _ in range(10):
+# 2. Wait for SIM card status to settle and activate Primary + Secondary GW sessions (DSDS)
+activated_any = False
+secondary_active = False
+for attempt in range(12):
     res = run(["qmicli", "-d", "qrtr://0", "--uim-get-card-status"])
     uim = res.stdout + res.stderr
-    if "Primary GW:" in uim and "session doesn't exist" not in uim:
-        log("Primary GW provisioning session is already active")
-        break
-    if "Card state: 'present'" in uim:
-        slot = None
-        present = False
-        in_usim = False
-        target_slot = None
-        target_aid = None
-        lines = uim.splitlines()
-        for i, line in enumerate(lines):
-            m = re.search(r"Slot \[(\d+)\]:", line)
-            if m:
-                slot = m.group(1)
-                present = False
-                in_usim = False
-            elif "Card state: 'present'" in line:
-                present = True
-            elif present and "Application type:" in line and "usim" in line:
-                in_usim = True
-            elif in_usim and "Application ID:" in line and i + 1 < len(lines):
-                aid = lines[i + 1].strip()
-                if re.fullmatch(r"[0-9A-Fa-f:]+", aid):
-                    target_slot = slot
-                    target_aid = aid
-                    break
-        if target_slot and target_aid:
-            log(f"Activating Primary GW USIM session on slot {target_slot} (AID={target_aid})")
+    pri_slot, sec_slot, usim_slots = parse_card_status(uim)
+
+    if not usim_slots and not pri_slot:
+        time.sleep(0.5)
+        continue
+
+    # On cold boot both SIM slots may take an extra tick to finish ATR/USIM detection.
+    if attempt < 2 and len(usim_slots) < 2 and not sec_slot:
+        time.sleep(0.5)
+        continue
+
+    if not pri_slot and usim_slots:
+        # Prefer slot 1 for Primary GW; if slot 1 is empty, promote slot 2 to Primary GW.
+        target = "1" if "1" in usim_slots else sorted(usim_slots.keys(), key=int)[0]
+        aid = usim_slots[target]
+        log(f"Activating Primary GW USIM session on slot {target} (AID={aid})")
+        act = run([
+            "qmicli", "-d", "qrtr://0",
+            f"--uim-change-provisioning-session=activate=yes,slot={target},"
+            f"session-type=primary-gw-provisioning,aid={aid}",
+        ])
+        log(act.stdout.strip() or act.stderr.strip())
+        if act.returncode == 0:
+            pri_slot = target
+            activated_any = True
+    elif pri_slot:
+        log(f"Primary GW provisioning session is already active on slot {pri_slot}")
+
+    if not sec_slot and pri_slot:
+        others = [s for s in sorted(usim_slots.keys(), key=int) if s != pri_slot]
+        if others:
+            target = others[0]
+            aid = usim_slots[target]
+            log(f"Activating Secondary GW USIM session on slot {target} (AID={aid})")
             act = run([
                 "qmicli", "-d", "qrtr://0",
-                f"--uim-change-provisioning-session=activate=yes,slot={target_slot},"
-                f"session-type=primary-gw-provisioning,aid={target_aid}",
+                f"--uim-change-provisioning-session=activate=yes,slot={target},"
+                f"session-type=secondary-gw-provisioning,aid={aid}",
             ])
             log(act.stdout.strip() or act.stderr.strip())
-            time.sleep(1.0)
-            break
-    time.sleep(0.5)
+            if act.returncode == 0:
+                sec_slot = target
+                activated_any = True
+    elif sec_slot:
+        log(f"Secondary GW provisioning session is already active on slot {sec_slot}")
+
+    secondary_active = bool(sec_slot)
+    break
+
+if activated_any:
+    time.sleep(1.0)
 
 # 3. Ensure online operating mode and 5G-first RAT selection preference
 run(["qmicli", "-d", "qrtr://0", "--dms-set-operating-mode=online"])
@@ -79,6 +215,9 @@ if "Acquisition order preference: '5gnr" not in pref or "5gnr" not in pref:
     run(["qmicli", "-d", "qrtr://0", "--nas-set-system-selection-preference=5gnr|lte|umts|gsm"])
 else:
     log("5G-preferred system selection preference already active")
+
+if secondary_active:
+    ensure_secondary_5g_pref()
 
 # 4. Ensure an IMS 3GPP profile exists for VoLTE/VoNR (81voltd)
 profiles = run(["qmicli", "-d", "qrtr://0", "--wds-get-profile-list=3gpp"]).stdout
