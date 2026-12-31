@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Mount Motorola Razr Fold (blanc) stock read-only firmware partitions (modem, bluetooth, dsp)
+# automatically choosing the active/populated A/B slot (_a or _b).
+set -euo pipefail
+
+detect_slot() {
+  local s=""
+  if command -v qbootctl >/dev/null 2>&1; then
+    s="$(qbootctl -c 2>/dev/null | sed -n 's/.*_\([ab]\).*/\1/p' | head -n1 || true)"
+  fi
+  if [ "$s" != "a" ] && [ "$s" != "b" ]; then
+    s="$(grep -oE 'androidboot\.slot_suffix=_[ab]' /proc/cmdline 2>/dev/null | sed 's/.*_//' | head -n1 || true)"
+  fi
+  if [ "$s" = "a" ] || [ "$s" = "b" ]; then
+    echo "$s"
+  else
+    echo "b"
+  fi
+}
+
+PRIMARY="$(detect_slot)"
+SECONDARY="$( [ "$PRIMARY" = "a" ] && echo "b" || echo "a" )"
+
+mount_fw_part() {
+  local base="$1" mp="$2"
+  mkdir -p "$mp"
+  if mountpoint -q "$mp" 2>/dev/null; then
+    return 0
+  fi
+  for slot in "$PRIMARY" "$SECONDARY"; do
+    local dev="/dev/disk/by-partlabel/${base}_${slot}"
+    if [ -b "$dev" ]; then
+      if mount -t ext4 -o ro,relatime,noload,nosuid,nodev,noexec "$dev" "$mp" 2>/dev/null || \
+         mount -o ro,relatime,nosuid,nodev,noexec "$dev" "$mp" 2>/dev/null; then
+        if [ -d "$mp/image" ] || [ -d "$mp/adsp" ] || [ "$(ls -A "$mp" 2>/dev/null | wc -l)" -gt 0 ]; then
+          echo "blanc-mount-fw: mounted ${base}_${slot} -> ${mp}"
+          return 0
+        fi
+        umount "$mp" 2>/dev/null || true
+      fi
+    fi
+  done
+  echo "blanc-mount-fw: WARNING: could not mount ${base}_{a,b} at ${mp}" >&2
+  return 0
+}
+
+mount_fw_part modem     /mnt/fw_modem
+mount_fw_part bluetooth /mnt/fw_bt
+mount_fw_part dsp       /mnt/fw_dsp

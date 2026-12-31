@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""
+Motorola Razr Fold (blanc) automatic inner/outer display switcher for KDE Plasma & GNOME.
+
+Monitors the dual Flip Hall sensors exposed on gpio-keys:
+  - SW_LID           (0x00, TLMM GPIO 198, primary flip hall)
+  - SW_MACHINE_COVER (0x10, TLMM GPIO 77,  secondary flip hall)
+
+Supported desktop backends (auto-detected):
+  - KDE Plasma (KWin via kscreen-doctor + KWin InputDevice touch binding)
+  - GNOME (Mutter via org.gnome.Mutter.DisplayConfig D-Bus + org.gnome.ScreenSaver)
+
+Disabling the inactive DRM panel automatically triggers kernel drm_panel_follower
+to suspend the inactive Goodix Berlin touchscreen and power off the inactive OLED.
+"""
+
+import fcntl
+import glob
+import logging
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+EV_SW = 0x05
+SW_LID = 0x00
+SW_MACHINE_COVER = 0x10
+
+IOC_NRBITS = 8
+IOC_TYPEBITS = 8
+IOC_SIZEBITS = 14
+IOC_NRSHIFT = 0
+IOC_TYPESHIFT = IOC_NRSHIFT + IOC_NRBITS
+IOC_SIZESHIFT = IOC_TYPESHIFT + IOC_TYPEBITS
+IOC_DIRSHIFT = IOC_SIZESHIFT + IOC_SIZEBITS
+IOC_READ = 2
+
+
+def _IOR(typ, nr, size):
+    return (
+        (IOC_READ << IOC_DIRSHIFT)
+        | (ord(typ) << IOC_TYPESHIFT)
+        | (nr << IOC_NRSHIFT)
+        | (size << IOC_SIZESHIFT)
+    )
+
+
+def EVIOCGNAME(length):
+    return _IOR("E", 0x06, length)
+
+
+def EVIOCGBIT(ev, length):
+    return _IOR("E", 0x20 + ev, length)
+
+
+def EVIOCGSW(length):
+    return _IOR("E", 0x1B, length)
+
+
+def test_bit(buf, bit):
+    idx = bit // 8
+    return idx < len(buf) and bool(buf[idx] & (1 << (bit % 8)))
+
+
+INPUT_EVENT_FMT = "llHHI"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="blanc-fold-switch: %(message)s",
+    stream=sys.stderr,
+)
+log = logging.getLogger("blanc-fold-switch")
+
+
+def load_config(path="/etc/blanc-fold.conf"):
+    cfg = {
+        "FOLD_ACTION": "continue",
+        "UNFOLD_WAKE": "1",
+        "DEBOUNCE_MS": "150",
+        "FOLD_SENSOR_MODE": "any",
+    }
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def ensure_wayland_env():
+    env = os.environ.copy()
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    env.setdefault("QT_QPA_PLATFORM", "wayland")
+    wd = env.get("WAYLAND_DISPLAY")
+    if not wd or not os.path.exists(os.path.join(rt, wd)):
+        sockets = sorted(glob.glob(os.path.join(rt, "wayland-*")))
+        for sock in sockets:
+            if not sock.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = os.path.basename(sock)
+                break
+    return env
+
+
+def detect_backend():
+    desktop = (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+    if "robotshell" in desktop:
+        return "robotshell"
+    if "gnome" in desktop:
+        return "gnome"
+    if "kde" in desktop or "plasma" in desktop:
+        return "kde"
+    # Probe D-Bus if XDG_CURRENT_DESKTOP is not set
+    try:
+        from gi.repository import Gio
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        names = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "ListNames", None, None, Gio.DBusCallFlags.NONE, 2000, None,
+        ).unpack()[0]
+        if "org.gnome.Mutter.DisplayConfig" in names:
+            return "gnome"
+        if "org.kde.KWin" in names:
+            return "kde"
+    except Exception:
+        pass
+    if shutil.which("kscreen-doctor"):
+        return "kde"
+    return "gnome"
+
+
+def find_fold_device():
+    candidates = []
+    by_path = "/dev/input/by-path/platform-gpio-keys-event"
+    if os.path.exists(by_path):
+        candidates.append(by_path)
+    candidates.extend(sorted(glob.glob("/dev/input/event*")))
+
+    seen = set()
+    for path in candidates:
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        try:
+            fd = os.open(real, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            name_buf = bytearray(256)
+            fcntl.ioctl(fd, EVIOCGNAME(len(name_buf)), name_buf)
+            name = name_buf.split(b"\x00", 1)[0].decode("utf-8", "replace")
+
+            ev_bits = bytearray(8)
+            fcntl.ioctl(fd, EVIOCGBIT(0, len(ev_bits)), ev_bits)
+            if not test_bit(ev_bits, EV_SW):
+                os.close(fd)
+                continue
+
+            sw_bits = bytearray(8)
+            fcntl.ioctl(fd, EVIOCGBIT(EV_SW, len(sw_bits)), sw_bits)
+            has_lid = test_bit(sw_bits, SW_LID)
+            has_cover = test_bit(sw_bits, SW_MACHINE_COVER)
+            if has_lid or has_cover:
+                log.info(
+                    "Using fold switch device %s (%s) [SW_LID=%s SW_MACHINE_COVER=%s]",
+                    real, name, has_lid, has_cover,
+                )
+                return fd, real, name, has_lid, has_cover
+        except OSError:
+            pass
+        os.close(fd)
+    return None, None, None, False, False
+
+
+def query_fold_sensors(fd, has_lid, has_cover):
+    buf = bytearray(8)
+    fcntl.ioctl(fd, EVIOCGSW(len(buf)), buf)
+    lid = test_bit(buf, SW_LID) if has_lid else False
+    cover = test_bit(buf, SW_MACHINE_COVER) if has_cover else False
+    return lid, cover
+
+
+def eval_folded(lid, cover, has_lid, has_cover, mode):
+    m = (mode or "any").lower()
+    if m == "primary" and has_lid:
+        return lid
+    if m == "secondary" and has_cover:
+        return cover
+    if m == "both" and has_lid and has_cover:
+        return lid and cover
+    return lid or cover
+
+
+def lock_session():
+    try:
+        subprocess.run(["loginctl", "lock-session"], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log.warning("lock-session failed: %s", e)
+
+
+# --- KDE KWin backend ---
+def kde_get_outputs():
+    try:
+        res = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True,
+                             timeout=5, env=ensure_wayland_env())
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    clean = ANSI_RE.sub("", res.stdout)
+    outputs = {}
+    cur = None
+    for line in clean.splitlines():
+        m = re.match(r"Output:\s+\d+\s+(\S+)", line)
+        if m:
+            cur = m.group(1)
+            outputs[cur] = {"enabled": False, "scale": 1.0}
+            continue
+        if not cur:
+            continue
+        s = line.strip()
+        if s == "enabled":
+            outputs[cur]["enabled"] = True
+        elif s == "disabled":
+            outputs[cur]["enabled"] = False
+        elif s.startswith("Scale:"):
+            try:
+                outputs[cur]["scale"] = float(s.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+    return outputs
+
+
+def kde_bind_touchscreens():
+    if os.path.exists("/usr/bin/blanc-kwin-touch-map"):
+        try:
+            subprocess.run(["/usr/bin/blanc-kwin-touch-map"], timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env=ensure_wayland_env())
+        except Exception as e:
+            log.warning("touch-map failed: %s", e)
+
+
+def kde_set_dpms(state):
+    try:
+        subprocess.run(["kscreen-doctor", "--dpms", state], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=ensure_wayland_env())
+    except Exception as e:
+        log.warning("kde dpms %s failed: %s", state, e)
+
+
+def kde_apply(lid_closed, is_transition, cfg):
+    outs = kde_get_outputs() or {}
+    env = ensure_wayland_env()
+    if lid_closed:
+        already_ok = (
+            outs.get("DSI-1", {}).get("enabled") is True
+            and outs.get("DSI-2", {}).get("enabled") is False
+            and abs(outs.get("DSI-1", {}).get("scale", 0.0) - 2.5) < 0.05
+        )
+        if not already_ok:
+            log.info("KDE: Switching to FOLDED (DSI-1 ON, DSI-2 OFF)")
+            res = subprocess.run([
+                "kscreen-doctor",
+                "output.DSI-1.enable",
+                "output.DSI-1.rotation.normal",
+                "output.DSI-1.scale.2.5",
+                "output.DSI-1.position.0,0",
+                "output.DSI-1.priority.1",
+                "output.DSI-2.disable",
+            ], capture_output=True, text=True, timeout=10, env=env)
+            if res.returncode != 0:
+                log.warning("kscreen-doctor fold rc=%d: %s", res.returncode, res.stderr.strip())
+        kde_bind_touchscreens()
+        if is_transition:
+            action = cfg.get("FOLD_ACTION", "continue").lower()
+            if action == "lock":
+                lock_session()
+                time.sleep(0.2)
+                kde_set_dpms("off")
+            elif action == "sleep":
+                kde_set_dpms("off")
+            else:
+                kde_set_dpms("on")
+    else:
+        already_ok = (
+            outs.get("DSI-2", {}).get("enabled") is True
+            and outs.get("DSI-1", {}).get("enabled") is False
+            and abs(outs.get("DSI-2", {}).get("scale", 0.0) - 3.0) < 0.05
+        )
+        if not already_ok:
+            log.info("KDE: Switching to UNFOLDED (DSI-2 ON, DSI-1 OFF)")
+            res = subprocess.run([
+                "kscreen-doctor",
+                "output.DSI-2.enable",
+                "output.DSI-2.rotation.left",
+                "output.DSI-2.scale.3",
+                "output.DSI-2.position.0,0",
+                "output.DSI-2.priority.1",
+                "output.DSI-1.disable",
+            ], capture_output=True, text=True, timeout=10, env=env)
+            if res.returncode != 0:
+                log.warning("kscreen-doctor unfold rc=%d: %s", res.returncode, res.stderr.strip())
+        kde_bind_touchscreens()
+        if is_transition and cfg.get("UNFOLD_WAKE", "1") == "1":
+            kde_set_dpms("on")
+
+
+# --- GNOME Mutter backend (org.gnome.Mutter.DisplayConfig) ---
+def gnome_bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def gnome_get_state():
+    from gi.repository import Gio
+    bus = gnome_bus()
+    res = bus.call_sync(
+        "org.gnome.Mutter.DisplayConfig",
+        "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig",
+        "GetCurrentState",
+        None, None, Gio.DBusCallFlags.NONE, 5000, None,
+    )
+    return res.unpack()
+
+
+def gnome_set_powersave(mode):
+    # 0 = ON, 3 = OFF
+    from gi.repository import Gio, GLib
+    try:
+        bus = gnome_bus()
+        bus.call_sync(
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            GLib.Variant("(ssv)", ("org.gnome.Mutter.DisplayConfig", "PowerSaveMode", GLib.Variant("i", mode))),
+            None, Gio.DBusCallFlags.NONE, 3000, None,
+        )
+    except Exception as e:
+        log.warning("gnome PowerSaveMode(%d) failed: %s", mode, e)
+
+
+def gnome_apply(lid_closed, is_transition, cfg):
+    from gi.repository import Gio, GLib
+    try:
+        serial, monitors, logical_monitors, _props = gnome_get_state()
+    except Exception as e:
+        log.warning("GNOME GetCurrentState failed: %s", e)
+        return
+
+    target_conn = "DSI-1" if lid_closed else "DSI-2"
+    target_scale_pref = 2.5 if lid_closed else 3.0
+    # MetaMonitorTransform: 0 = NORMAL, 1 = 90 deg CCW (left)
+    target_transform = 0 if lid_closed else 1
+
+    # Check if already configured with only target_conn
+    active_conns = []
+    for lm in logical_monitors:
+        for m in lm[5]:
+            active_conns.append(m[0])
+    if active_conns == [target_conn] and len(logical_monitors) == 1:
+        cur_transform = logical_monitors[0][3]
+        if cur_transform == target_transform:
+            log.info("GNOME: %s state already active", "FOLDED" if lid_closed else "UNFOLDED")
+        else:
+            active_conns = []
+
+    if active_conns != [target_conn]:
+        chosen_mode = None
+        chosen_scale = 1.0
+        for mon in monitors:
+            conn = mon[0][0]
+            if conn != target_conn:
+                continue
+            modes = mon[1]
+            # Prefer mode marked is-preferred or is-current, else highest resolution/refresh
+            best = None
+            for mode in modes:
+                mid, w, h, rr, pref_s, sup_s, mprops = mode
+                score = (
+                    1 if mprops.get("is-preferred") else 0,
+                    w * h,
+                    rr,
+                )
+                if best is None or score > best[0]:
+                    best = (score, mid, sup_s, pref_s)
+            if best:
+                _, chosen_mode, sup_s, pref_s = best
+                if sup_s:
+                    chosen_scale = min(sup_s, key=lambda s: abs(s - target_scale_pref))
+                else:
+                    chosen_scale = pref_s or 1.0
+            break
+
+        if not chosen_mode:
+            log.warning("GNOME: target connector %s not found in monitors", target_conn)
+            return
+
+        log.info("GNOME: Switching to %s (%s mode=%s scale=%.2f transform=%d)",
+                 "FOLDED" if lid_closed else "UNFOLDED",
+                 target_conn, chosen_mode, chosen_scale, target_transform)
+        try:
+            bus = gnome_bus()
+            params = GLib.Variant(
+                "(uua(iiduba(ssa{sv}))a{sv})",
+                (
+                    serial,
+                    1,  # method=1 (temporary)
+                    [(0, 0, float(chosen_scale), target_transform, True, [(target_conn, chosen_mode, {})])],
+                    {},
+                ),
+            )
+            bus.call_sync(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "ApplyMonitorsConfig",
+                params, None, Gio.DBusCallFlags.NONE, 5000, None,
+            )
+        except Exception as e:
+            log.warning("GNOME ApplyMonitorsConfig failed: %s", e)
+
+    if is_transition:
+        if lid_closed:
+            action = cfg.get("FOLD_ACTION", "continue").lower()
+            if action == "lock":
+                lock_session()
+                time.sleep(0.2)
+                gnome_set_powersave(3)
+            elif action == "sleep":
+                gnome_set_powersave(3)
+            else:
+                gnome_set_powersave(0)
+        elif cfg.get("UNFOLD_WAKE", "1") == "1":
+            gnome_set_powersave(0)
+
+
+def wait_for_compositor(backend, timeout_s=30.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if backend == "kde":
+            outs = kde_get_outputs()
+            if outs and ("DSI-1" in outs or "DSI-2" in outs):
+                return True
+        elif backend == "gnome":
+            try:
+                _s, mons, _lms, _p = gnome_get_state()
+                if any(m[0][0] in ("DSI-1", "DSI-2") for m in mons):
+                    return True
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return False
+
+
+def main():
+    backend = detect_backend()
+    if backend == "robotshell":
+        log.info("Robot Shell active (robot-wm owns dual foldable panels); exiting cleanly.")
+        return 0
+    log.info("Detected desktop backend: %s", backend)
+
+    running = True
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+    def handle_sig(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    cfg = load_config()
+    debounce_s = max(0.05, float(cfg.get("DEBOUNCE_MS", "150")) / 1000.0)
+    sensor_mode = cfg.get("FOLD_SENSOR_MODE", "any")
+
+    fd = None
+    has_lid = False
+    has_cover = False
+    for _ in range(30):
+        if not running:
+            break
+        fd, _dev, _name, has_lid, has_cover = find_fold_device()
+        if fd is not None:
+            break
+        time.sleep(0.5)
+
+    if fd is None:
+        log.error("No fold hall switch input device found; exiting")
+        os.close(wake_r)
+        os.close(wake_w)
+        return 1
+
+    if not wait_for_compositor(backend, 30.0):
+        log.warning("Timed out waiting for %s display outputs; continuing anyway", backend)
+
+    apply_fn = kde_apply if backend == "kde" else gnome_apply
+
+    lid, cover = query_fold_sensors(fd, has_lid, has_cover)
+    current_closed = eval_folded(lid, cover, has_lid, has_cover, sensor_mode)
+    log.info("Initial fold state: %s (lid=%d cover=%d)",
+             "FOLDED" if current_closed else "UNFOLDED", int(lid), int(cover))
+    apply_fn(current_closed, is_transition=False, cfg=cfg)
+
+    pending_deadline = None
+    try:
+        while running:
+            timeout = max(0.0, pending_deadline - time.monotonic()) if pending_deadline is not None else None
+            rlist, _, _ = select.select([fd, wake_r], [], [], timeout)
+            if wake_r in rlist:
+                try:
+                    os.read(wake_r, 64)
+                except BlockingIOError:
+                    pass
+                if not running:
+                    break
+            if fd in rlist:
+                try:
+                    data = os.read(fd, INPUT_EVENT_SIZE * 32)
+                except BlockingIOError:
+                    data = b""
+                except OSError as e:
+                    log.error("Read error on fold switch: %s", e)
+                    break
+                offset = 0
+                while offset + INPUT_EVENT_SIZE <= len(data):
+                    _sec, _usec, ev_type, ev_code, _ev_val = struct.unpack_from(INPUT_EVENT_FMT, data, offset)
+                    offset += INPUT_EVENT_SIZE
+                    if ev_type == EV_SW and ev_code in (SW_LID, SW_MACHINE_COVER):
+                        pending_deadline = time.monotonic() + debounce_s
+            if pending_deadline is not None and time.monotonic() >= pending_deadline:
+                cfg = load_config()
+                debounce_s = max(0.05, float(cfg.get("DEBOUNCE_MS", "150")) / 1000.0)
+                sensor_mode = cfg.get("FOLD_SENSOR_MODE", "any")
+                lid, cover = query_fold_sensors(fd, has_lid, has_cover)
+                actual_closed = eval_folded(lid, cover, has_lid, has_cover, sensor_mode)
+                pending_deadline = None
+                if actual_closed != current_closed:
+                    current_closed = actual_closed
+                    apply_fn(current_closed, is_transition=True, cfg=cfg)
+    finally:
+        signal.set_wakeup_fd(-1)
+        os.close(fd)
+        os.close(wake_r)
+        os.close(wake_w)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

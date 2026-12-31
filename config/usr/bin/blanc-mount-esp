@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Mount or unmount the `esp` logical partition inside Android `super` (/dev/disk/by-partlabel/super)
+# Usage:
+#   sudo blanc-mount-esp.sh [mountpoint]        (default: /efi)
+#   sudo blanc-mount-esp.sh --umount [mountpoint]
+set -euo pipefail
+
+if [ "${1:-}" = "--umount" ] || [ "${1:-}" = "-u" ]; then
+  MP="${2:-/efi}"
+  if mountpoint -q "$MP"; then
+    sync
+    umount "$MP"
+  fi
+  [ -e /dev/mapper/blanc-esp ] && dmsetup remove blanc-esp || true
+  echo "Unmounted $MP"
+  exit 0
+fi
+
+MP="${1:-/efi}"
+if mountpoint -q "$MP"; then
+  echo "Already mounted: $MP"
+  exit 0
+fi
+
+SUPER="/dev/disk/by-partlabel/super"
+[ -b "$SUPER" ] || SUPER="/dev/sde36"
+
+# Parse exact `esp` linear extent from liblp metadata at +0x3000
+read -r START_SEC NUM_SEC < <(python3 - "$SUPER" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    f.seek(0x1000)
+    gmagic, gsz, _, max_sz, slots, _ = struct.unpack_from("<II32sIII", f.read(64), 0)
+    assert gmagic == 0x616c4467, f"Bad LP geometry magic {gmagic:#x}"
+    f.seek(0x3000)
+    hdr = f.read(256)
+    hmagic, maj, minv, hsz = struct.unpack_from("<IHHI", hdr, 0)
+    assert hmagic == 0x414C5030, f"Bad LP header magic {hmagic:#x}"
+    tbl_sz = struct.unpack_from("<I", hdr, 44)[0]
+    p_off, p_num, p_esz = struct.unpack_from("<III", hdr, 80)
+    e_off, e_num, e_esz = struct.unpack_from("<III", hdr, 92)
+    f.seek(0x3000 + hsz)
+    tbl = f.read(tbl_sz)
+    for i in range(p_num):
+        po = p_off + i * p_esz
+        name = tbl[po:po+36].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        if name == "esp":
+            first_e, num_e = struct.unpack_from("<II", tbl, po + 40)
+            eo = e_off + first_e * e_esz
+            nsec, etype, psec = struct.unpack_from("<QIQ", tbl, eo)
+            assert etype == 0, f"Non-linear extent {etype}"
+            print(psec, nsec)
+            sys.exit(0)
+raise SystemExit("esp logical partition not found in super")
+PY
+)
+
+mkdir -p "$MP"
+if [ -b /dev/mapper/blanc-esp ]; then
+  dmsetup remove blanc-esp 2>/dev/null || true
+fi
+
+# UFS /dev/sde36 has 4096-byte logical sectors, while ESP FAT32 uses 512-byte sectors.
+# Mount via loop (512-byte logical block size) directly at the exact LP extent.
+mount -t vfat -o "rw,relatime,umask=0077,offset=$((START_SEC * 512)),sizelimit=$((NUM_SEC * 512))" "$SUPER" "$MP"
+echo "Mounted super:esp (${START_SEC}+${NUM_SEC} sectors) -> $MP"

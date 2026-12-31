@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CFG="/sys/kernel/config"
+G="$CFG/usb_gadget/blanc"
+
+if ! mountpoint -q "$CFG" 2>/dev/null; then
+  mkdir -p "$CFG"
+  mount -t configfs none "$CFG" || true
+fi
+
+# If an earlier run already bound any gadget to a UDC, leave it intact.
+for udc_file in "$CFG"/usb_gadget/*/UDC; do
+  [ -e "$udc_file" ] || continue
+  cur="$(cat "$udc_file" 2>/dev/null || true)"
+  if [ -n "$cur" ]; then
+    echo "blanc-usb-gadget: gadget already bound ($udc_file -> $cur); keeping existing setup."
+    exit 0
+  fi
+done
+
+# Wait up to 15s for a UDC (e.g., a600000.usb)
+UDC=""
+for _ in $(seq 1 60); do
+  for d in /sys/class/udc/*; do
+    [ -e "$d" ] || continue
+    UDC="$(basename "$d")"
+    break
+  done
+  [ -n "$UDC" ] && break
+  sleep 0.25
+done
+
+if [ -z "$UDC" ]; then
+  echo "blanc-usb-gadget: WARNING: no UDC found in /sys/class/udc" >&2
+  exit 0
+fi
+
+mkdir -p "$G"
+echo 0x22b8 > "$G/idVendor"
+echo 0x7400 > "$G/idProduct"
+echo 0x0100 > "$G/bcdDevice"
+echo 0x0200 > "$G/bcdUSB"
+echo 0xef   > "$G/bDeviceClass"
+echo 0x02   > "$G/bDeviceSubClass"
+echo 0x01   > "$G/bDeviceProtocol"
+
+mkdir -p "$G/strings/0x409"
+echo "blanc-arch" > "$G/strings/0x409/serialnumber"
+echo "Motorola" > "$G/strings/0x409/manufacturer"
+echo "Razr Fold" > "$G/strings/0x409/product"
+
+# MSFT100 OS Descriptors for composite RNDIS + MTP/ADB enumeration
+echo 1 > "$G/os_desc/use" 2>/dev/null || true
+echo 0x1 > "$G/os_desc/b_vendor_code" 2>/dev/null || true
+echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true
+
+mkdir -p "$G/configs/c.1/strings/0x409"
+echo "RNDIS+ACM" > "$G/configs/c.1/strings/0x409/configuration"
+echo 500 > "$G/configs/c.1/MaxPower"
+
+# RNDIS network function (dev=02:88:45:00:00:01, host=02:88:45:00:00:02)
+if mkdir -p "$G/functions/rndis.usb0"; then
+  echo "02:88:45:00:00:01" > "$G/functions/rndis.usb0/dev_addr"
+  echo "02:88:45:00:00:02" > "$G/functions/rndis.usb0/host_addr"
+  echo "RNDIS" > "$G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id" 2>/dev/null || true
+  echo "5162001" > "$G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id" 2>/dev/null || true
+  ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/rndis.usb0"
+fi
+
+# CDC-ACM serial console function (ttyGS0)
+if mkdir -p "$G/functions/acm.usb0"; then
+  ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
+fi
+
+# Pre-create FunctionFS instances for Android ADB/MTP/PTP (bound dynamically by robot-usb-mgr
+# once Android writes ep0 descriptors; never linked here so early-boot Linux SSH never blocks).
+mkdir -p "$G/functions/ffs.adb" "$G/functions/ffs.mtp" "$G/functions/ffs.ptp" 2>/dev/null || true
+if mkdir -p /dev/usb-ffs/adb /dev/usb-ffs/mtp /dev/usb-ffs/ptp; then
+  mountpoint -q /dev/usb-ffs 2>/dev/null || mount --bind /dev/usb-ffs /dev/usb-ffs || true
+  mount --make-rshared /dev/usb-ffs 2>/dev/null || true
+  mountpoint -q /dev/usb-ffs/adb 2>/dev/null || mount -t functionfs -o rmode=0555,fmode=0666,uid=1000,gid=2000 adb /dev/usb-ffs/adb 2>/dev/null || true
+  mountpoint -q /dev/usb-ffs/mtp 2>/dev/null || mount -t functionfs -o rmode=0555,fmode=0666,uid=1000,gid=1024 mtp /dev/usb-ffs/mtp 2>/dev/null || true
+  mountpoint -q /dev/usb-ffs/ptp 2>/dev/null || mount -t functionfs -o rmode=0555,fmode=0666,uid=1000,gid=1024 ptp /dev/usb-ffs/ptp 2>/dev/null || true
+fi
+
+ln -sf "$G/configs/c.1" "$G/os_desc/c.1" 2>/dev/null || true
+echo "$UDC" > "$G/UDC"
+echo "blanc-usb-gadget: bound RNDIS+ACM gadget to $UDC (FunctionFS ready for robot-usb-mgr)"

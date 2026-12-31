@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Ensure stock firmware partition symlinks exist (self-healing for fresh installs)
+set -euo pipefail
+
+if [ -d /mnt/fw_modem/image ] && [ ! -L /usr/lib/firmware/qcom/alor/adsp.mdt ]; then
+    mkdir -p /usr/lib/firmware/qcom/alor/motorola/blanc
+    for f in /mnt/fw_modem/image/*; do
+        [ -e "$f" ] || continue
+        bn="$(basename "$f")"
+        ln -sf "/mnt/fw_modem/image/$bn" "/usr/lib/firmware/$bn"
+        ln -sf "/mnt/fw_modem/image/$bn" "/usr/lib/firmware/qcom/$bn"
+        ln -sf "/mnt/fw_modem/image/$bn" "/usr/lib/firmware/qcom/alor/$bn"
+        ln -sf "/mnt/fw_modem/image/$bn" "/usr/lib/firmware/qcom/alor/motorola/blanc/$bn"
+    done
+fi
+
+if [ -d /mnt/fw_bt/image ] && [ ! -L /usr/lib/firmware/qca/gngbtfw20.mbn ]; then
+    mkdir -p /usr/lib/firmware/qca
+    for f in /mnt/fw_bt/image/*; do
+        [ -e "$f" ] || continue
+        bn="$(basename "$f")"
+        ln -sf "/mnt/fw_bt/image/$bn" "/usr/lib/firmware/qca/$bn"
+    done
+fi
+
+# WCN7851 (Peach v2) firmware symlinks for ath12k
+if [ -d /mnt/fw_modem/image/peach ]; then
+    mkdir -p /usr/lib/firmware/ath12k/WCN7851/hw2.0
+    ln -sf /mnt/fw_modem/image/peach/amss20.bin /usr/lib/firmware/ath12k/WCN7851/hw2.0/amss.bin
+    ln -sf /mnt/fw_modem/image/peach/phy_ucode20.elf /usr/lib/firmware/ath12k/WCN7851/hw2.0/m3.bin
+    ln -sf /mnt/fw_modem/image/peach/aux_ucode20.elf /usr/lib/firmware/ath12k/WCN7851/hw2.0/aux_ucode.bin
+    ln -sf /mnt/fw_modem/image/peach/qdss_trace_config_v2.cfg /usr/lib/firmware/ath12k/WCN7851/hw2.0/qdss_trace_config.cfg
+    ln -sf /mnt/fw_modem/image/peach/bdwlan.elf.blanc.epa /usr/lib/firmware/ath12k/WCN7851/hw2.0/board.bin
+    ln -sf /mnt/fw_modem/image/peach/regdb.bin /usr/lib/firmware/ath12k/WCN7851/hw2.0/regdb.bin
+fi
+
+# AudioReach topology symlink for Motorola-Blanc
+if [ -f /usr/lib/firmware/qcom/molokai/Motorola-Vantage-tplg.bin.zst ] && \
+   [ ! -e /usr/lib/firmware/qcom/molokai/Motorola-Blanc-tplg.bin.zst ]; then
+    ln -sf Motorola-Vantage-tplg.bin.zst /usr/lib/firmware/qcom/molokai/Motorola-Blanc-tplg.bin.zst
+fi
+
+# Iris VPU40 hardware video codec firmware symlinks
+if [ -f /mnt/fw_modem/image/vpu40_1v.mbn ]; then
+    mkdir -p /usr/lib/firmware/qcom/alor /usr/lib/firmware/qcom/vpu
+    ln -sf /mnt/fw_modem/image/vpu40_1v.mbn /usr/lib/firmware/qcom/alor/vpu40_1v.mbn
+    ln -sf /mnt/fw_modem/image/vpu40_1v.mbn /usr/lib/firmware/qcom/vpu/vpu40_1v.mbn
+fi
+
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+# Re-probe Wi-Fi PCIe device if deferred during early initramfs boot
+if [ -d /sys/bus/pci/devices/0000:01:00.0 ] && [ ! -e /sys/bus/pci/devices/0000:01:00.0/driver ]; then
+    echo 0000:01:00.0 > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    sleep 0.2
+fi
+
+# Re-probe IPA platform device if early initramfs boot lacked firmware
+if [ -d /sys/bus/platform/devices/3f40000.ipa ] && [ ! -e /sys/bus/platform/devices/3f40000.ipa/driver ]; then
+    echo 3f40000.ipa > /sys/bus/platform/drivers_probe 2>/dev/null || true
+    sleep 0.2
+fi
+
+for r in /sys/class/remoteproc/remoteproc*; do
+    [ -e "$r" ] || continue
+    name="$(cat "$r/name" 2>/dev/null || true)"
+    state="$(cat "$r/state" 2>/dev/null || true)"
+    case "$name" in
+        adsp|cdsp)
+            if [ "$state" = "offline" ]; then
+                echo start > "$r/state" 2>/dev/null || true
+                sleep 0.2
+            fi
+            ;;
+    esac
+done
+
+# Program a deterministic per-device locally-administered Bluetooth public address
+# (QCA Peach/WCN7851 boots with invalid all-zero BD_ADDR without NVM/btmgmt init)
+if [ -d /sys/class/bluetooth/hci0 ] && command -v btmgmt >/dev/null 2>&1; then
+    SEED=""
+    [ -r /sys/devices/soc0/serial_number ] && SEED="$(tr -d '\0\r\n ' < /sys/devices/soc0/serial_number)"
+    [ -z "$SEED" ] && [ -r /etc/machine-id ] && SEED="$(tr -d '\0\r\n ' < /etc/machine-id)"
+    [ -z "$SEED" ] && SEED="moto-blanc-default"
+    HASH="$(printf '%s-bt-mac' "$SEED" | sha256sum | awk '{print $1}')"
+    BT_MAC="$(printf '02:%s:%s:%s:%s:%s' "${HASH:0:2}" "${HASH:2:2}" "${HASH:4:2}" "${HASH:6:2}" "${HASH:8:2}")"
+    btmgmt --index 0 public-addr "$BT_MAC" >/dev/null 2>&1 || true
+fi
+exit 0

@@ -1,0 +1,14 @@
+[Unit]
+Description=Motorola Razr Fold (blanc) USB ConfigFS Gadget (RNDIS+ACM+FunctionFS)
+DefaultDependencies=no
+After=local-fs.target sys-kernel-config.mount systemd-udev-trigger.service
+Before=network-pre.target systemd-networkd.service sshd.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/blanc-usb-gadget
+
+[Install]
+WantedBy=sysinit.target

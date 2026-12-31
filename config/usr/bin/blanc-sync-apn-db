@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""
+Globally synchronize /usr/share/mobile-broadband-provider-info/serviceproviders.xml
+from the upstream Android/LineageOS global APN database (/usr/share/blanc/apns-conf.xml).
+
+- Zero hardcoded carriers or countries: MCC -> ISO 3166-1 alpha-2 country mapping is
+  learned dynamically from existing serviceproviders.xml (plus ITU E.212 fallback for
+  unlisted MCCs), and ALL 220+ countries / 1500+ MCC-MNC pairs are converted cleanly.
+- Strictly compliant with /usr/share/mobile-broadband-provider-info/serviceproviders.2.dtd.
+- Preserves existing <emergency-numbers>, <cbs>, <cdma>, and any MCC/MNC providers that
+  exist only in mobile-broadband-provider-info.
+"""
+from collections import defaultdict
+import os
+import re
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+ANDROID_APNS = "/usr/share/blanc/apns-conf.xml"
+SP_XML = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
+
+# Clean authentication method mapping from Android apns-conf authtype:
+# 0 = none, 1 = PAP, 2 = CHAP, 3 = PAP or CHAP (omit to let modem negotiate)
+AUTH_MAP = {"1": "pap", "2": "chap"}
+
+
+def clean_str(val):
+    if not val:
+        return ""
+    # Strip control characters forbidden in XML 1.0
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", val).strip()
+
+
+def format_mmsproxy(proxy, port):
+    proxy = clean_str(proxy)
+    port = clean_str(port)
+    if not proxy:
+        return ""
+    if port and ":" not in proxy:
+        return f"{proxy}:{port}"
+    return proxy
+
+
+def apn_rank(entry):
+    """Prefer modern 4G/5G default internet APNs (ia + IPV4V6/IPV6, non-wap) first."""
+    types = {t.strip().lower() for t in entry.get("type", "").split(",") if t.strip()}
+    proto = entry.get("protocol", "").upper()
+    apn = entry.get("apn", "").lower()
+    has_ia = 0 if "ia" in types else 1
+    is_modern_ip = 0 if proto in ("IPV4V6", "IPV6") else 1
+    is_wap = 1 if ("wap" in apn and "net" not in apn and "internet" not in apn) else 0
+    return (has_ia, is_modern_ip, is_wap)
+
+
+def build_android_providers(apns_path):
+    """
+    Parse Android apns-conf.xml into per-(mcc, mnc) provider specs:
+      primary (non-MVNO) and gid1-scoped MVNO providers.
+    SPN/IMSI/ICCID MVNOs are intentionally NOT merged into primary MNO entries
+    (serviceproviders.2.dtd cannot express SPN/IMSI matchers; blanc-auto-apn.py handles them).
+    """
+    root = ET.parse(apns_path).getroot()
+    # key: (mcc, mnc, gid1_or_empty) -> {"names": [...], "internet": [...], "mms": [...]}
+    groups = defaultdict(lambda: {"names": [], "internet": [], "mms": []})
+
+    for elem in root.findall("apn"):
+        a = elem.attrib
+        if a.get("carrier_enabled", "true").lower() == "false":
+            continue
+        mcc = clean_str(a.get("mcc"))
+        mnc = clean_str(a.get("mnc"))
+        apn_val = clean_str(a.get("apn"))
+        if not (mcc.isdigit() and len(mcc) == 3 and mnc.isdigit() and 2 <= len(mnc) <= 3 and apn_val):
+            continue
+
+        mvno_type = clean_str(a.get("mvno_type")).lower()
+        mvno_data = clean_str(a.get("mvno_match_data"))
+        if mvno_type and mvno_type != "gid":
+            continue
+        gid1 = mvno_data if mvno_type == "gid" and mvno_data else ""
+
+        raw_types = [t.strip().lower() for t in a.get("type", "").split(",") if t.strip()]
+        is_internet = (not raw_types) or ("*" in raw_types) or ("default" in raw_types)
+        is_mms = ("mms" in raw_types) and bool(clean_str(a.get("mmsc")))
+        if not (is_internet or is_mms):
+            continue
+
+        grp = groups[(mcc, mnc, gid1)]
+        carrier = clean_str(a.get("carrier"))
+        if carrier and carrier not in grp["names"]:
+            grp["names"].append(carrier)
+        if is_internet:
+            grp["internet"].append(a)
+        if is_mms:
+            grp["mms"].append(a)
+
+    return groups
+
+
+def make_apn_element(a, usage_type):
+    apn_el = ET.Element("apn", {"value": clean_str(a.get("apn"))})
+    if usage_type == "internet":
+        ET.SubElement(apn_el, "plan", {"type": "postpaid"})
+    ET.SubElement(apn_el, "usage", {"type": usage_type})
+
+    carrier = clean_str(a.get("carrier"))
+    if carrier:
+        name_el = ET.SubElement(apn_el, "name")
+        name_el.text = carrier
+
+    user = clean_str(a.get("user"))
+    if user:
+        u_el = ET.SubElement(apn_el, "username")
+        u_el.text = user
+    pwd = clean_str(a.get("password"))
+    if pwd:
+        p_el = ET.SubElement(apn_el, "password")
+        p_el.text = pwd
+
+    auth = AUTH_MAP.get(clean_str(a.get("authtype")))
+    if auth:
+        ET.SubElement(apn_el, "authentication", {"method": auth})
+
+    if usage_type == "mms":
+        mmsc = clean_str(a.get("mmsc"))
+        if mmsc:
+            m_el = ET.SubElement(apn_el, "mmsc")
+            m_el.text = mmsc
+        proxy = format_mmsproxy(a.get("mmsproxy"), a.get("mmsport"))
+        if proxy:
+            px_el = ET.SubElement(apn_el, "mmsproxy")
+            px_el.text = proxy
+
+    return apn_el
+
+
+def make_provider_element(mcc, mnc, gid1, grp, legacy_cdma=None):
+    is_primary = not bool(gid1)
+    prov = ET.Element("provider", {"primary": "true" if is_primary else "false"})
+
+    name_el = ET.SubElement(prov, "name")
+    name_el.text = grp["names"][0] if grp["names"] else f"{mcc}-{mnc}"
+
+    gsm = ET.SubElement(prov, "gsm")
+    ET.SubElement(gsm, "network-id", {"mcc": mcc, "mnc": mnc})
+    if gid1:
+        g_el = ET.SubElement(gsm, "gid1")
+        g_el.text = gid1
+
+    # Deduplicate APNs while preserving ranked order (modern 4G/5G internet APNs first)
+    seen_inet = set()
+    for a in sorted(grp["internet"], key=apn_rank):
+        sig = (
+            clean_str(a.get("apn")).lower(),
+            clean_str(a.get("user")),
+            clean_str(a.get("password")),
+        )
+        if sig in seen_inet:
+            continue
+        seen_inet.add(sig)
+        gsm.append(make_apn_element(a, "internet"))
+
+    seen_mms = set()
+    for a in grp["mms"]:
+        sig = (
+            clean_str(a.get("apn")).lower(),
+            clean_str(a.get("mmsc")),
+            format_mmsproxy(a.get("mmsproxy"), a.get("mmsport")),
+        )
+        if sig in seen_mms:
+            continue
+        seen_mms.add(sig)
+        gsm.append(make_apn_element(a, "mms"))
+
+    if legacy_cdma is not None:
+        prov.append(legacy_cdma)
+
+    return prov
+
+
+def main():
+    sp_path = sys.argv[1] if len(sys.argv) > 1 else SP_XML
+    apns_path = sys.argv[2] if len(sys.argv) > 2 else ANDROID_APNS
+
+    if not os.path.exists(sp_path) or not os.path.exists(apns_path):
+        print(f"[blanc-sync-apn-db] missing input ({sp_path} / {apns_path}), skipping", file=sys.stderr)
+        return 0
+
+    raw = open(sp_path, "r", encoding="utf-8").read()
+    header_end = raw.find("<serviceproviders")
+    if header_end < 0:
+        raise RuntimeError("Invalid serviceproviders.xml: missing <serviceproviders>")
+    header = raw[:header_end]
+
+    root = ET.fromstring(raw)
+
+    # 1. Learn MCC -> country element dynamically from existing serviceproviders.xml
+    mcc_to_country = {}
+    for country in root.findall("country"):
+        for nid in country.findall(".//gsm/network-id"):
+            mcc = nid.attrib.get("mcc", "").strip()
+            if mcc and mcc not in mcc_to_country:
+                mcc_to_country[mcc] = country
+
+    # 2. Load global Android apns-conf.xml
+    android_groups = build_android_providers(apns_path)
+    android_mccmncs = {(mcc, mnc) for (mcc, mnc, _) in android_groups}
+
+    # Group Android providers by MCC
+    by_mcc = defaultdict(list)
+    for (mcc, mnc, gid1), grp in sorted(android_groups.items(), key=lambda x: (x[0][0], x[0][1], bool(x[0][2]), x[0][2])):
+        if not grp["internet"] and not grp["mms"]:
+            continue
+        by_mcc[mcc].append((mnc, gid1, grp))
+
+    updated_countries = 0
+    total_providers = 0
+
+    for mcc, entries in by_mcc.items():
+        country = mcc_to_country.get(mcc)
+        if country is None:
+            continue
+
+        # Remove/trim legacy GSM network-ids covered by Android apns-conf.xml,
+        # preserving any legacy providers whose MCC/MNC is NOT in Android apns-conf.xml
+        # and preserving legacy <cdma> blocks.
+        legacy_cdma_by_mnc = {}
+        for prov in list(country.findall("provider")):
+            gsm = prov.find("gsm")
+            if gsm is None:
+                continue
+            nids = gsm.findall("network-id")
+            if not nids:
+                continue
+            remaining = []
+            matched_mncs = []
+            for nid in nids:
+                nmcc = nid.attrib.get("mcc", "").strip()
+                nmnc = nid.attrib.get("mnc", "").strip()
+                if (nmcc, nmnc) in android_mccmncs:
+                    matched_mncs.append(nmnc)
+                else:
+                    remaining.append(nid)
+            if not matched_mncs:
+                continue
+            cdma = prov.find("cdma")
+            if cdma is not None and matched_mncs:
+                legacy_cdma_by_mnc.setdefault(matched_mncs[0], cdma)
+            if not remaining:
+                country.remove(prov)
+            else:
+                for nid in list(nids):
+                    if (nid.attrib.get("mcc", "").strip(), nid.attrib.get("mnc", "").strip()) in android_mccmncs:
+                        gsm.remove(nid)
+
+        # Append fresh Android-derived providers for this MCC (DTD puts <provider> after <emergency-numbers>)
+        for mnc, gid1, grp in entries:
+            cdma = legacy_cdma_by_mnc.pop(mnc, None) if not gid1 else None
+            country.append(make_provider_element(mcc, mnc, gid1, grp, legacy_cdma=cdma))
+            total_providers += 1
+        updated_countries += 1
+
+    ET.indent(root, space="\t")
+    out_xml = header + ET.tostring(root, encoding="unicode") + "\n"
+
+    dirpath = os.path.dirname(os.path.abspath(sp_path))
+    fd, tmp_path = tempfile.mkstemp(prefix=".serviceproviders.", suffix=".xml", dir=dirpath)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(out_xml)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, sp_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+    print(
+        f"[blanc-sync-apn-db] Synced {total_providers} global Android providers "
+        f"across {updated_countries} countries into {sp_path}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Stage Qualcomm ADSP/SSC sensor registry & HexagonFS tree for Motorola Razr Fold (blanc / SM8845).
+#
+# SAFETY: Factory `persist` (/dev/disk/by-partlabel/persist, /dev/sde2) is ALWAYS mounted
+# strictly read-only with journal replay disabled (`ro,noload,nosuid,nodev,noexec`), copied
+# to local storage under /var/lib/hexagonrpcd/, and unmounted immediately. Factory persist
+# is NEVER mounted read-write or modified.
+set -euo pipefail
+
+PERSIST_DEV="/dev/disk/by-partlabel/persist"
+STATE_DIR="/var/lib/hexagonrpcd"
+STAGED_PERSIST="${STATE_DIR}/persist_sensors"
+STAGED_SENSORS="${STATE_DIR}/sensors"
+STAGED_REGISTRY="${STAGED_SENSORS}/registry"
+STAGED_CONFIG="${STAGED_SENSORS}/config"
+STAGED_SNS_REG_CONF="${STAGED_SENSORS}/sns_reg.conf"
+STAGED_SOCINFO="${STATE_DIR}/socinfo"
+QCOM_ROOT="/usr/share/qcom/alor/Motorola/blanc"
+DSP_ADSP_DIR="/mnt/fw_dsp/adsp"
+SOCINFO_SYSFS="/sys/devices/soc0"
+RUNTIME_DIR="/run/hexagonrpcd"
+
+REFRESH=0
+if [ "${1:-}" = "--refresh" ]; then
+  REFRESH=1
+fi
+
+log() {
+  echo "[blanc-sensors-setup] $*" >&2
+}
+
+ensure_symlink() {
+  local src="$1" dst="$2"
+  if [ -d "${dst}" ] && [ ! -L "${dst}" ]; then
+    rm -rf "${dst}"
+  fi
+  ln -sfn "${src}" "${dst}"
+}
+
+mkdir -p "${STATE_DIR}" "${STAGED_SENSORS}" "${STAGED_REGISTRY}" "${STAGED_CONFIG}" \
+         "${STAGED_SOCINFO}" "${RUNTIME_DIR}" "${QCOM_ROOT}/sensors" "${QCOM_ROOT}/dsp" "${QCOM_ROOT}/acdb"
+
+# Stage factory sensor registry from persist (read-only) on first boot or --refresh
+REG_COUNT=$(find "${STAGED_PERSIST}/registry/registry" -maxdepth 1 -type f 2>/dev/null | wc -l)
+if [ "${REFRESH}" -eq 1 ] || [ "${REG_COUNT}" -lt 5 ]; then
+  if [ -b "${PERSIST_DEV}" ]; then
+    MP="$(mktemp -d /run/blanc-persist-ro.XXXXXX)"
+    TMP_STAGE=""
+    cleanup() {
+      if [ -n "${TMP_STAGE}" ] && [ -d "${TMP_STAGE}" ]; then
+        rm -rf "${TMP_STAGE}" 2>/dev/null || true
+      fi
+      if mountpoint -q "${MP}" 2>/dev/null; then
+        umount "${MP}" 2>/dev/null || true
+      fi
+      rmdir "${MP}" 2>/dev/null || true
+    }
+    trap cleanup EXIT
+
+    if mount -t ext4 -o ro,noload,nosuid,nodev,noexec "${PERSIST_DEV}" "${MP}"; then
+      if [ -d "${MP}/sensors/registry/registry" ]; then
+        TMP_STAGE="$(mktemp -d "${STATE_DIR}/.stage.XXXXXX")"
+        cp -a "${MP}/sensors" "${TMP_STAGE}/persist_sensors"
+        chown -R root:root "${TMP_STAGE}/persist_sensors"
+        chmod -R u=rwX,go=rX "${TMP_STAGE}/persist_sensors"
+
+        rm -rf "${STAGED_PERSIST}"
+        mv "${TMP_STAGE}/persist_sensors" "${STAGED_PERSIST}"
+
+        rmdir "${TMP_STAGE}" 2>/dev/null || rm -rf "${TMP_STAGE}"
+        TMP_STAGE=""
+
+        NEW_COUNT=$(find "${STAGED_PERSIST}/registry/registry" -maxdepth 1 -type f 2>/dev/null | wc -l)
+        log "Staged ${NEW_COUNT} factory sensor registry files from read-only persist"
+      else
+        log "WARNING: ${MP}/sensors/registry/registry not found in persist"
+      fi
+      umount "${MP}"
+      rmdir "${MP}"
+      trap - EXIT
+    else
+      log "WARNING: failed to mount ${PERSIST_DEV} read-only (ro,noload)"
+      cleanup
+      trap - EXIT
+    fi
+  else
+    log "WARNING: ${PERSIST_DEV} block device not present; skipping persist staging"
+  fi
+fi
+
+# Ensure staged persist_sensors/registry/registry directory always exists
+mkdir -p "${STAGED_PERSIST}/registry/registry"
+ensure_symlink "${STAGED_PERSIST}/registry/registry" "${STAGED_REGISTRY}"
+
+# Populate staged socinfo regular files (exact st_size for apps_std stat + mainline fallbacks)
+if [ -d "${SOCINFO_SYSFS}" ]; then
+  for node in family machine revision soc_id hw_platform platform_subtype platform_subtype_id platform_version; do
+    if [ -r "${SOCINFO_SYSFS}/${node}" ]; then
+      tr -d '\0' < "${SOCINFO_SYSFS}/${node}" > "${STAGED_SOCINFO}/${node}" 2>/dev/null || true
+    fi
+  done
+fi
+[ -s "${STAGED_SOCINFO}/soc_id" ] || printf '685\n' > "${STAGED_SOCINFO}/soc_id"
+[ -s "${STAGED_SOCINFO}/revision" ] || printf '1.0\n' > "${STAGED_SOCINFO}/revision"
+[ -s "${STAGED_SOCINFO}/hw_platform" ] || printf 'QRD\n' > "${STAGED_SOCINFO}/hw_platform"
+[ -s "${STAGED_SOCINFO}/platform_subtype" ] || printf 'Unknown\n' > "${STAGED_SOCINFO}/platform_subtype"
+[ -s "${STAGED_SOCINFO}/platform_subtype_id" ] || printf '0\n' > "${STAGED_SOCINFO}/platform_subtype_id"
+[ -s "${STAGED_SOCINFO}/platform_version" ] || printf '65536\n' > "${STAGED_SOCINFO}/platform_version"
+chmod 0644 "${STAGED_SOCINFO}/"*
+
+# Match version from staged factory persist/sensors/registry/sns_reg_version so ADSP loads
+# the pre-parsed factory registry directly without attempting to wipe/re-parse JSON configs.
+SNS_REG_VER="version=32"
+if [ -r "${STAGED_PERSIST}/registry/sns_reg_version" ]; then
+  PARSED_VER="$(grep -m1 -E '^version=[0-9]+' "${STAGED_PERSIST}/registry/sns_reg_version" | tr -d '\r' || true)"
+  if [ -n "${PARSED_VER}" ]; then
+    SNS_REG_VER="${PARSED_VER}"
+  fi
+fi
+
+# Always write clean Qualcomm SEE sns_reg_config (no '#' comments; exact key=val syntax)
+cat > "${STAGED_SNS_REG_CONF}" <<EOF
+${SNS_REG_VER}
+file=hw_platform=/sys/devices/soc0/hw_platform
+file=platform_subtype=/sys/devices/soc0/platform_subtype
+file=platform_subtype_id=/sys/devices/soc0/platform_subtype_id
+file=platform_version=/sys/devices/soc0/platform_version
+file=soc_id=/sys/devices/soc0/soc_id
+file=revision=/sys/devices/soc0/revision
+file=input=json.lst
+file=config=/vendor/etc/sensors/config
+file=output=/mnt/vendor/persist/sensors/registry/registry
+EOF
+chmod 0644 "${STAGED_SNS_REG_CONF}"
+
+# Ensure non-empty json.lst + no-op JSON config so sns_registry's process_config_dir()
+# completes cleanly without modifying any of the 341 pre-parsed factory registry files.
+if [ ! -s "${STAGED_CONFIG}/json.lst" ]; then
+  cat > "${STAGED_CONFIG}/blanc_noop.json" <<'EOF'
+{
+  "config": {
+    "hw_platform": ["NONE"]
+  }
+}
+EOF
+  printf 'blanc_noop.json\n' > "${STAGED_CONFIG}/json.lst"
+  chmod 0644 "${STAGED_CONFIG}/blanc_noop.json" "${STAGED_CONFIG}/json.lst"
+fi
+
+# Wire canonical HexagonFS root at /usr/share/qcom/alor/Motorola/blanc
+ensure_symlink "${STAGED_PERSIST}" "${QCOM_ROOT}/sensors/persist"
+ensure_symlink "${STAGED_PERSIST}/registry/registry" "${QCOM_ROOT}/sensors/registry"
+ensure_symlink "${STAGED_CONFIG}" "${QCOM_ROOT}/sensors/config"
+ensure_symlink "${STAGED_SNS_REG_CONF}" "${QCOM_ROOT}/sensors/sns_reg.conf"
+ensure_symlink "${STAGED_SOCINFO}" "${QCOM_ROOT}/socinfo"
+
+if [ -d "${DSP_ADSP_DIR}" ]; then
+  ensure_symlink "${DSP_ADSP_DIR}" "${QCOM_ROOT}/dsp/adsp"
+fi
+
+# Wait briefly on cold boot for ADSP rpmsg/fastrpc char device after remoteproc starts
+for _ in $(seq 1 60); do
+  [ -c /dev/fastrpc-adsp-secure ] && break
+  sleep 0.25
+done
+
+exit 0

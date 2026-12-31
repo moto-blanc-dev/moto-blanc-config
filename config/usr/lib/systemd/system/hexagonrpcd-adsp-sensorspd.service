@@ -1,0 +1,19 @@
+[Unit]
+Description=Server for FastRPC remote procedure calls from Qualcomm ADSP - sensorspd (blanc)
+After=local-fs.target blanc-fw-mount.service blanc-hw-init.service
+Wants=blanc-fw-mount.service blanc-hw-init.service
+ConditionPathExists=!/dev/fastrpc-sdsp
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+RuntimeDirectory=hexagonrpcd
+StateDirectory=hexagonrpcd
+ExecStartPre=/usr/bin/blanc-sensors-setup
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-adsp-secure -d adsp -s -R /usr/share/qcom/alor/Motorola/blanc
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

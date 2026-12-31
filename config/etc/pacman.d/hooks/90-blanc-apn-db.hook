@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/share/mobile-broadband-provider-info/serviceproviders.xml
+Target = usr/share/blanc/apns-conf.xml
+
+[Action]
+Description = Synchronizing global Android APN database into mobile-broadband-provider-info...
+When = PostTransaction
+Exec = /usr/bin/blanc-sync-apn-db

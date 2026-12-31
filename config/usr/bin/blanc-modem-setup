@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""
+Motorola Razr Fold (blanc / SM8845) early modem setup before ModemManager:
+  1. Wait for QMI UIM (11) and NAS (3) services on QRTR node 0.
+  2. Activate Primary GW USIM provisioning session on the present SIM slot.
+  3. Set DMS online mode and 5G-preferred RAT order (5gnr|lte|umts|gsm).
+  4. Ensure a 3GPP 'ims' IPv4v6 profile exists for 81voltd VoLTE/VoNR bring-up.
+"""
+import re
+import subprocess
+import time
+
+
+def run(cmd, check=False):
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def log(msg):
+    print(f"[blanc-modem-setup] {msg}", flush=True)
+
+
+# 1. Wait for QMI UIM (11) and NAS (3) on QRTR node 0
+for _ in range(60):
+    out = run(["qrtr-lookup"]).stdout
+    lines = [l.split() for l in out.splitlines()]
+    has_uim = any(len(c) >= 5 and c[0] == "11" and c[3] == "0" for c in lines)
+    has_nas = any(len(c) >= 5 and c[0] == "3" and c[3] == "0" for c in lines)
+    if has_uim and has_nas:
+        break
+    time.sleep(0.5)
+
+# 2. Wait for SIM card status to settle and activate Primary GW provisioning session if needed
+for _ in range(10):
+    res = run(["qmicli", "-d", "qrtr://0", "--uim-get-card-status"])
+    uim = res.stdout + res.stderr
+    if "Primary GW:" in uim and "session doesn't exist" not in uim:
+        log("Primary GW provisioning session is already active")
+        break
+    if "Card state: 'present'" in uim:
+        slot = None
+        present = False
+        in_usim = False
+        target_slot = None
+        target_aid = None
+        lines = uim.splitlines()
+        for i, line in enumerate(lines):
+            m = re.search(r"Slot \[(\d+)\]:", line)
+            if m:
+                slot = m.group(1)
+                present = False
+                in_usim = False
+            elif "Card state: 'present'" in line:
+                present = True
+            elif present and "Application type:" in line and "usim" in line:
+                in_usim = True
+            elif in_usim and "Application ID:" in line and i + 1 < len(lines):
+                aid = lines[i + 1].strip()
+                if re.fullmatch(r"[0-9A-Fa-f:]+", aid):
+                    target_slot = slot
+                    target_aid = aid
+                    break
+        if target_slot and target_aid:
+            log(f"Activating Primary GW USIM session on slot {target_slot} (AID={target_aid})")
+            act = run([
+                "qmicli", "-d", "qrtr://0",
+                f"--uim-change-provisioning-session=activate=yes,slot={target_slot},"
+                f"session-type=primary-gw-provisioning,aid={target_aid}",
+            ])
+            log(act.stdout.strip() or act.stderr.strip())
+            time.sleep(1.0)
+            break
+    time.sleep(0.5)
+
+# 3. Ensure online operating mode and 5G-first RAT selection preference
+run(["qmicli", "-d", "qrtr://0", "--dms-set-operating-mode=online"])
+pref = run(["qmicli", "-d", "qrtr://0", "--nas-get-system-selection-preference"]).stdout
+if "Acquisition order preference: '5gnr" not in pref or "5gnr" not in pref:
+    log("Setting 5G-preferred system selection preference (5gnr|lte|umts|gsm)")
+    run(["qmicli", "-d", "qrtr://0", "--nas-set-system-selection-preference=5gnr|lte|umts|gsm"])
+else:
+    log("5G-preferred system selection preference already active")
+
+# 4. Ensure an IMS 3GPP profile exists for VoLTE/VoNR (81voltd)
+profiles = run(["qmicli", "-d", "qrtr://0", "--wds-get-profile-list=3gpp"]).stdout
+if re.search(r"APN:\s*'ims'", profiles, re.IGNORECASE):
+    log("3GPP 'ims' profile already present")
+else:
+    log("Creating fallback 3GPP 'ims' IPv4v6 profile")
+    cr = run([
+        "qmicli", "-d", "qrtr://0",
+        "--wds-create-profile=3gpp,apn=ims,pdp-type=IPV4V6,apn-type-mask=ims",
+    ])
+    log(cr.stdout.strip() or cr.stderr.strip())
+
+log("Modem setup complete")

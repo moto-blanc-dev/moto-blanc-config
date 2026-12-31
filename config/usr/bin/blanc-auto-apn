@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""
+Android-style global SIM-aware Automatic APN daemon for Linux Mobile
+(ModemManager + NetworkManager + LineageOS/AOSP global apns-conf.xml).
+
+Zero hardcoded carriers or countries:
+  Tier 1: Match SIM home MCC/MNC + Android MVNO attributes (gid1, spn, imsi, iccid)
+          against /usr/share/blanc/apns-conf.xml (6,900+ global entries, 220+ MCCs),
+          using the modem's LTE/5G Initial EPS Bearer & 3GPP profile as tiebreaker.
+  Tier 2: Fallback to modem firmware's 3GPP default profile / Initial EPS Bearer
+          (from Qualcomm global PDC carrier MBNs / network attach).
+  Tier 3: Fallback to NetworkManager gsm.auto-config=true (globally synced
+          mobile-broadband-provider-info).
+
+Respects manual user APN profiles: if the user creates a manual NetworkManager GSM
+connection in Plasma Mobile Settings, blanc-auto-apn backs off automatically.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+from gi.repository import Gio, GLib
+
+APNS_XML = "/usr/share/blanc/apns-conf.xml"
+MANAGED_UUID = "7f0cda20-61f1-4e91-b40d-7ad02740dc6c"
+MANAGED_NAME = "Mobile Data"
+
+MM_BUS = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MM_MODEM_IFACE = "org.freedesktop.ModemManager1.Modem"
+MM_3GPP_IFACE = "org.freedesktop.ModemManager1.Modem.Modem3gpp"
+MM_PM_IFACE = "org.freedesktop.ModemManager1.Modem.Modem3gpp.ProfileManager"
+MM_SIM_IFACE = "org.freedesktop.ModemManager1.Sim"
+MM_BEARER_IFACE = "org.freedesktop.ModemManager1.Bearer"
+
+NM_BUS = "org.freedesktop.NetworkManager"
+NM_PATH = "/org/freedesktop/NetworkManager"
+NM_IFACE = "org.freedesktop.NetworkManager"
+
+# MMModem3gppRegistrationState: HOME=1, ROAMING=5, HOME_SMS_ONLY=6, ROAMING_SMS_ONLY=7,
+# HOME_CSFB_NOT_PREFERRED=9, ROAMING_CSFB_NOT_PREFERRED=10
+ROAMING_STATES = {5, 7, 10}
+REGISTERED_STATES = {1, 5, 6, 7, 9, 10}
+# MMBearerApnType (ModemManager-enums.h): INITIAL=1<<0, DEFAULT=1<<1, IMS=1<<2
+MM_APN_TYPE_DEFAULT = 1 << 1
+MM_APN_TYPE_IMS = 1 << 2
+
+
+def log(msg):
+    print(f"[blanc-auto-apn] {msg}", flush=True)
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def unpack_variant(val):
+    return val.unpack() if isinstance(val, GLib.Variant) else val
+
+
+def load_android_apns(path=APNS_XML):
+    if not os.path.exists(path):
+        log(f"Warning: {path} not found; will rely on modem 3GPP profiles / NM auto-config")
+        return {}
+    root = ET.parse(path).getroot()
+    by_mccmnc = {}
+    for elem in root.findall("apn"):
+        a = dict(elem.attrib)
+        if a.get("carrier_enabled", "true").lower() == "false":
+            continue
+        mcc = a.get("mcc", "").strip()
+        mnc = a.get("mnc", "").strip()
+        if mcc and mnc:
+            by_mccmnc.setdefault((mcc, mnc), []).append(a)
+    log(f"Loaded global Android APN DB ({sum(len(v) for v in by_mccmnc.values())} entries, {len(by_mccmnc)} MCC/MNCs)")
+    return by_mccmnc
+
+
+def mvno_matches(entry, sim):
+    """Exact AOSP ApnSetting MVNO matcher: gid, spn, imsi, iccid."""
+    mtype = entry.get("mvno_type", "").strip().lower()
+    mdata = entry.get("mvno_match_data", "").strip()
+    if not mtype:
+        return True, False  # matches generic MNO, is_mvno=False
+
+    if not mdata:
+        return False, True
+
+    if mtype == "gid":
+        gid1 = sim.get("gid1", "")
+        if not gid1 or set(gid1.lower()) == {"f"}:
+            return False, True
+        return gid1.lower().startswith(mdata.lower()), True
+
+    if mtype == "spn":
+        spn = sim.get("operator_name", "").strip()
+        if not spn:
+            return False, True
+        if spn.lower() == mdata.lower():
+            return True, True
+        try:
+            return bool(re.fullmatch(mdata, spn, re.IGNORECASE)), True
+        except re.error:
+            return False, True
+
+    if mtype == "imsi":
+        imsi = sim.get("imsi", "").strip()
+        if not imsi or len(imsi) < len(mdata):
+            return False, True
+        for ch_sim, ch_pat in zip(imsi, mdata):
+            if ch_pat.lower() == "x":
+                continue
+            if ch_sim != ch_pat:
+                return False, True
+        return True, True
+
+    if mtype == "iccid":
+        iccid = sim.get("iccid", "").strip()
+        if not iccid:
+            return False, True
+        for part in mdata.split(","):
+            part = part.strip()
+            if part and iccid.startswith(part):
+                return True, True
+        return False, True
+
+    return False, True
+
+
+def entry_has_type(entry, target):
+    raw = entry.get("type", "").strip()
+    if not raw or raw == "*":
+        return target == "default"
+    types = {t.strip().lower() for t in raw.split(",") if t.strip()}
+    return target in types or "*" in types
+
+
+def candidate_mccmncs(sim):
+    """Return SIM home (mcc, mnc) pairs (never visited roaming PLMN!)."""
+    out = []
+    op = sim.get("operator_id", "").strip()
+    if op.isdigit() and len(op) in (5, 6):
+        out.append((op[:3], op[3:]))
+    imsi = sim.get("imsi", "").strip()
+    if imsi.isdigit() and len(imsi) >= 6:
+        for mnc_len in (2, 3):
+            pair = (imsi[:3], imsi[3:3 + mnc_len])
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
+def select_android_apn(apn_db, sim, modem_default_apns, target_type="default"):
+    """Select best matching Android APN for this SIM's home MCC/MNC and MVNO identity."""
+    entries = []
+    for pair in candidate_mccmncs(sim):
+        if pair in apn_db:
+            entries = apn_db[pair]
+            break
+    if not entries:
+        return None
+
+    mvno_hits = []
+    mno_hits = []
+    for e in entries:
+        if not e.get("apn", "").strip():
+            continue
+        if not entry_has_type(e, target_type):
+            continue
+        matched, is_mvno = mvno_matches(e, sim)
+        if not matched:
+            continue
+        (mvno_hits if is_mvno else mno_hits).append(e)
+
+    pool = mvno_hits if mvno_hits else mno_hits
+    if not pool:
+        return None
+
+    spn_low = sim.get("operator_name", "").strip().lower()
+    spn_tokens = [t for t in re.split(r"[^a-z0-9\u4e00-\u9fff\u3040-\u30ff]+", spn_low) if len(t) >= 3]
+    modem_apns_low = {a.lower() for a in modem_default_apns if a}
+
+    def rank(e):
+        apn_low = e.get("apn", "").strip().lower()
+        carrier_low = e.get("carrier", "").strip().lower()
+        types = {t.strip().lower() for t in e.get("type", "").split(",") if t.strip()}
+        proto = e.get("protocol", "").upper()
+        matches_modem = 0 if (apn_low and apn_low in modem_apns_low) else 1
+        matches_spn = 0 if (spn_low and (spn_low in carrier_low or any(tok in carrier_low for tok in spn_tokens))) else 1
+        has_ia = 0 if "ia" in types else 1
+        modern_ip = 0 if proto in ("IPV4V6", "IPV6") else 1
+        is_wap = 1 if ("wap" in apn_low and "net" not in apn_low and "internet" not in apn_low) else 0
+        return (matches_modem, matches_spn, has_ia, modern_ip, is_wap)
+
+    pool.sort(key=rank)
+    return pool[0]
+
+
+def get_nm_gsm_connections():
+    """Return list of dicts describing all NetworkManager GSM connections."""
+    res = run(["nmcli", "-t", "-f", "UUID,TYPE,NAME", "connection", "show"])
+    conns = []
+    for line in res.stdout.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3 or parts[1] != "gsm":
+            continue
+        uuid, _, name = parts
+        show = run(["nmcli", "-t", "connection", "show", uuid]).stdout
+        kv = {}
+        for sline in show.splitlines():
+            if ":" in sline:
+                k, v = sline.split(":", 1)
+                kv[k.strip()] = v.strip()
+        conns.append({"uuid": uuid, "name": name, "props": kv})
+    return conns
+
+
+def has_user_manual_gsm_conn(conns, sim):
+    """Return True if the user manually configured a non-managed GSM APN for this SIM."""
+    iccid = sim.get("iccid", "")
+    sim_op = sim.get("operator_id", "")
+    for c in conns:
+        props = c["props"]
+        if c["uuid"] == MANAGED_UUID:
+            continue
+        c_sim = props.get("gsm.sim-id", "")
+        c_op = props.get("gsm.sim-operator-id", "")
+        c_apn = props.get("gsm.apn", "")
+        if c_sim and iccid and c_sim != iccid:
+            continue
+        if c_op and sim_op and c_op != sim_op:
+            continue
+        if c_apn:
+            return c["name"]
+    return None
+
+
+def apply_nm_apn(sim, apn_spec, is_roaming, wwan_enabled=True, modem_registered=False):
+    """Upsert managed NetworkManager GSM connection cleanly if changed."""
+    conns = get_nm_gsm_connections()
+    manual = has_user_manual_gsm_conn(conns, sim)
+    if manual:
+        log(f"Respecting user manual GSM profile '{manual}'; skipping auto-APN update")
+        return
+
+    managed = next((c for c in conns if c["uuid"] == MANAGED_UUID), None)
+
+    apn = apn_spec.get("apn", "").strip()
+    user = apn_spec.get("user", "").strip()
+    password = apn_spec.get("password", "").strip()
+    authtype = apn_spec.get("authtype", "").strip()
+    proto = (apn_spec.get("roaming_protocol") if is_roaming else apn_spec.get("protocol")) or apn_spec.get("protocol") or "IPV4V6"
+    proto = proto.strip().upper()
+    if proto not in ("IP", "IPV6", "IPV4V6"):
+        proto = "IPV4V6"
+
+    ip4_method = "disabled" if proto == "IPV6" else "auto"
+    ip6_method = "disabled" if proto == "IP" else "auto"
+    # Never disable IPv4 when roaming unless explicitly required by network; dual-stack auto is safest on Linux
+    if is_roaming and proto == "IPV6":
+        ip4_method = "auto"
+
+    auto_cfg = "no" if apn else "yes"
+    sim_op = sim.get("operator_id", "")
+
+    if managed is None:
+        log(f"Creating managed '{MANAGED_NAME}' connection (apn={apn or '<auto-config>'})")
+        args = [
+            "nmcli", "connection", "add",
+            "type", "gsm",
+            "ifname", "*",
+            "con-name", MANAGED_NAME,
+            "connection.uuid", MANAGED_UUID,
+            "connection.autoconnect", "yes",
+            "connection.autoconnect-retries", "0",
+            "gsm.home-only", "no",
+            "gsm.auto-config", auto_cfg,
+            "ipv4.method", ip4_method,
+            "ipv4.route-metric", "700",
+            "ipv6.method", ip6_method,
+            "ipv6.route-metric", "700",
+        ]
+        if apn:
+            args += ["gsm.apn", apn]
+        if user:
+            args += ["gsm.username", user]
+        if password:
+            args += ["gsm.password", password]
+        if sim_op:
+            args += ["gsm.sim-operator-id", sim_op]
+        res = run(args)
+        if res.returncode != 0:
+            log(f"nmcli add failed: {res.stderr.strip()}")
+            return
+        if wwan_enabled and modem_registered:
+            run(["nmcli", "--wait", "10", "connection", "up", MANAGED_UUID])
+        return
+
+    # Check whether anything actually needs to change
+    p = managed["props"]
+    cur_apn = p.get("gsm.apn", "")
+    cur_user = p.get("gsm.username", "")
+    cur_auto = p.get("gsm.auto-config", "")
+    cur_ip4 = p.get("ipv4.method", "")
+    cur_ip6 = p.get("ipv6.method", "")
+    cur_op = p.get("gsm.sim-operator-id", "")
+    cur_retries = p.get("connection.autoconnect-retries", "")
+    cur_m4 = p.get("ipv4.route-metric", "")
+    cur_m6 = p.get("ipv6.route-metric", "")
+    autoconnect = p.get("connection.autoconnect", "yes") == "yes"
+
+    # Keep auth flags clean: 1=PAP (refuse-chap), 2=CHAP (refuse-pap), else default
+    refuse_chap = "yes" if authtype == "1" else ""
+    refuse_pap = "yes" if authtype == "2" else ""
+    cur_rchap = p.get("ppp.refuse-chap", "")
+    cur_rpap = p.get("ppp.refuse-pap", "")
+
+    changed = (
+        cur_apn != apn
+        or cur_user != user
+        or cur_auto != auto_cfg
+        or cur_ip4 != ip4_method
+        or cur_ip6 != ip6_method
+        or cur_op != sim_op
+        or cur_retries != "0"
+        or cur_m4 != "700"
+        or cur_m6 != "700"
+        or (refuse_chap and cur_rchap != refuse_chap)
+        or (refuse_pap and cur_rpap != refuse_pap)
+    )
+    active = run(["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"]).stdout.splitlines()
+    is_active = managed["uuid"] in active
+
+    if not changed:
+        if wwan_enabled and modem_registered and autoconnect and not is_active:
+            log(f"WWAN enabled and modem registered while '{managed['name']}' inactive; activating")
+            run(["nmcli", "--wait", "10", "connection", "up", managed["uuid"]])
+        else:
+            log(f"Managed '{managed['name']}' already matches SIM {sim_op} -> apn='{apn}' ({proto})")
+        return
+
+    log(f"Updating '{managed['name']}': SIM {sim_op} ({sim.get('operator_name', '')}) -> apn='{apn or '<auto>'}' proto={proto} (roaming={is_roaming})")
+    mod = [
+        "nmcli", "connection", "modify", managed["uuid"],
+        "connection.autoconnect-retries", "0",
+        "gsm.auto-config", auto_cfg,
+        "gsm.apn", apn,
+        "gsm.username", user,
+        "gsm.password", password,
+        "gsm.sim-operator-id", sim_op,
+        "gsm.home-only", "no",
+        "ipv4.method", ip4_method,
+        "ipv4.route-metric", "700",
+        "ipv6.method", ip6_method,
+        "ipv6.route-metric", "700",
+    ]
+    if refuse_chap:
+        mod += ["ppp.refuse-chap", refuse_chap]
+    if refuse_pap:
+        mod += ["ppp.refuse-pap", refuse_pap]
+    res = run(mod)
+    if res.returncode != 0:
+        log(f"nmcli modify failed: {res.stderr.strip()}")
+        return
+
+    # Never call `nmcli con up` while WWAN is disabled (airplane mode / data off)
+    if not wwan_enabled:
+        return
+    if is_active:
+        run(["nmcli", "connection", "down", managed["uuid"]])
+        if modem_registered:
+            run(["nmcli", "--wait", "10", "connection", "up", managed["uuid"]])
+    elif autoconnect and modem_registered:
+        run(["nmcli", "--wait", "10", "connection", "up", managed["uuid"]])
+
+
+def ensure_ims_profile(modem_has_ims, ims_entry):
+    if modem_has_ims:
+        return
+    ims_apn = (ims_entry.get("apn", "").strip() if ims_entry else "") or "ims"
+    proto = (ims_entry.get("protocol", "").strip().upper() if ims_entry else "") or "IPV4V6"
+    pdp = {"IP": "IPV4", "IPV6": "IPV6", "IPV4V6": "IPV4V6"}.get(proto, "IPV4V6")
+    log(f"No 3GPP IMS profile in modem; creating apn='{ims_apn}' pdp-type={pdp}")
+    res = run([
+        "qmicli", "-p", "-d", "qrtr://0",
+        f"--wds-create-profile=3gpp,apn={ims_apn},pdp-type={pdp},apn-type-mask=ims",
+    ])
+    if res.returncode != 0:
+        log(f"IMS profile creation skipped/failed: {res.stderr.strip()}")
+
+
+class BlancAutoApn:
+    def __init__(self, bus):
+        self.bus = bus
+        self.apn_db = load_android_apns()
+        self.last_sig = None
+        self.pending_timer = 0
+
+    def schedule_sync(self, delay_ms=1000):
+        if self.pending_timer:
+            GLib.source_remove(self.pending_timer)
+        self.pending_timer = GLib.timeout_add(delay_ms, self._do_sync)
+
+    def _get_props(self, path, iface):
+        try:
+            v = self.bus.call_sync(
+                MM_BUS, path, "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", (iface,)), GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE, 3000, None,
+            )
+            return v.unpack()[0]
+        except GLib.Error:
+            return {}
+
+    def _get_modem_3gpp_profiles(self, modem_path):
+        default_apns = []
+        has_ims = False
+        try:
+            v = self.bus.call_sync(
+                MM_BUS, modem_path, MM_PM_IFACE, "List",
+                None, GLib.VariantType("(aa{sv})"),
+                Gio.DBusCallFlags.NONE, 5000, None,
+            )
+            for prof in v.unpack()[0]:
+                apn = str(prof.get("apn", "")).strip()
+                apn_type = int(prof.get("apn-type", 0) or 0)
+                if apn and (apn_type & MM_APN_TYPE_DEFAULT):
+                    default_apns.append(apn)
+                if (apn_type & MM_APN_TYPE_IMS) or apn.lower() == "ims":
+                    has_ims = True
+        except GLib.Error:
+            pass
+        return default_apns, has_ims
+
+    def _get_initial_eps_apn(self, m3gpp):
+        bpath = m3gpp.get("InitialEpsBearer", "/")
+        if not bpath or bpath == "/":
+            return ""
+        bprops = self._get_props(bpath, MM_BEARER_IFACE)
+        props = bprops.get("Properties", {})
+        return str(props.get("apn", "")).strip()
+
+    def _is_wwan_enabled(self):
+        try:
+            v = self.bus.call_sync(
+                NM_BUS, NM_PATH, "org.freedesktop.DBus.Properties", "Get",
+                GLib.Variant("(ss)", (NM_IFACE, "WwanEnabled")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            return bool(v.unpack()[0])
+        except GLib.Error:
+            return True
+
+    def _do_sync(self):
+        self.pending_timer = 0
+        wwan_enabled = self._is_wwan_enabled()
+        try:
+            objs = self.bus.call_sync(
+                MM_BUS, MM_PATH, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                None, GLib.VariantType("(a{oa{sa{sv}}})"),
+                Gio.DBusCallFlags.NONE, 5000, None,
+            ).unpack()[0]
+        except GLib.Error:
+            return GLib.SOURCE_REMOVE
+
+        for mpath, ifaces in objs.items():
+            modem = ifaces.get(MM_MODEM_IFACE)
+            m3gpp = ifaces.get(MM_3GPP_IFACE)
+            if not modem or not m3gpp:
+                continue
+
+            sim_path = modem.get("Sim", "/")
+            if not sim_path or sim_path == "/":
+                continue
+
+            sim_props = self._get_props(sim_path, MM_SIM_IFACE)
+            imsi = str(sim_props.get("Imsi", "")).strip()
+            iccid = str(sim_props.get("SimIdentifier", "")).strip()
+            op_id = str(sim_props.get("OperatorIdentifier", "")).strip()
+            op_name = str(sim_props.get("OperatorName", "")).strip()
+            gid1_raw = sim_props.get("Gid1", b"")
+            if isinstance(gid1_raw, (bytes, bytearray)):
+                gid1 = gid1_raw.hex().upper()
+            elif isinstance(gid1_raw, list):
+                gid1 = bytes(gid1_raw).hex().upper()
+            else:
+                gid1 = ""
+
+            if not op_id and not imsi:
+                continue
+
+            modem_state = int(modem.get("State", 0) or 0)
+            reg_state = int(m3gpp.get("RegistrationState", 0) or 0)
+            is_roaming = reg_state in ROAMING_STATES
+            modem_registered = (reg_state in REGISTERED_STATES) or (modem_state >= 8)
+            is_connected = (modem_state == 11)
+            visited_op = str(m3gpp.get("OperatorCode", "")).strip()
+
+            sig = (mpath, iccid, imsi, op_id, op_name, gid1, is_roaming,
+                   wwan_enabled, modem_registered, is_connected)
+            if sig == self.last_sig:
+                continue
+
+            sim = {
+                "imsi": imsi,
+                "iccid": iccid,
+                "operator_id": op_id,
+                "operator_name": op_name,
+                "gid1": gid1,
+            }
+
+            modem_def_apns, modem_has_ims = self._get_modem_3gpp_profiles(mpath)
+            init_apn = self._get_initial_eps_apn(m3gpp)
+            if init_apn and init_apn not in modem_def_apns:
+                modem_def_apns.insert(0, init_apn)
+
+            # Tier 1: Global Android apns-conf.xml (home SIM MCC/MNC + MVNO)
+            chosen = select_android_apn(self.apn_db, sim, modem_def_apns, target_type="default")
+            source = "android-apns-conf"
+            if not chosen and modem_def_apns:
+                # Tier 2: Modem firmware 3GPP default profile / Initial EPS Bearer
+                chosen = {"apn": modem_def_apns[0], "protocol": "IPV4V6", "roaming_protocol": "IPV4V6"}
+                source = "modem-3gpp-profile"
+            if not chosen:
+                # Tier 3: NetworkManager built-in gsm.auto-config=true
+                chosen = {"apn": "", "protocol": "IPV4V6", "roaming_protocol": "IPV4V6"}
+                source = "nm-auto-config"
+
+            log(
+                f"SIM home={op_id or imsi[:5]} ('{op_name}') visited={visited_op or '-'} "
+                f"roaming={is_roaming} wwan={wwan_enabled} reg={modem_registered} "
+                f"state={modem_state} modem_apns={modem_def_apns} -> "
+                f"selected apn='{chosen.get('apn', '')}' via {source} "
+                f"(carrier='{chosen.get('carrier', '')}')"
+            )
+            apply_nm_apn(sim, chosen, is_roaming,
+                         wwan_enabled=wwan_enabled,
+                         modem_registered=modem_registered)
+
+            ims_entry = select_android_apn(self.apn_db, sim, [], target_type="ims")
+            ensure_ims_profile(modem_has_ims, ims_entry)
+
+            self.last_sig = sig
+
+        return GLib.SOURCE_REMOVE
+
+    def on_dbus_event(self, *_args):
+        self.schedule_sync(800)
+
+    def on_nm_props_changed(self, _conn, _sender, _path, _iface, _sig, params):
+        try:
+            iface, changed, _inv = params.unpack()
+            if iface == NM_IFACE and "WwanEnabled" in changed:
+                self.last_sig = None
+                self.schedule_sync(500)
+        except Exception:
+            self.schedule_sync(800)
+
+
+def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    svc = BlancAutoApn(bus)
+
+    bus.signal_subscribe(
+        MM_BUS, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
+        None, None, Gio.DBusSignalFlags.NONE, svc.on_dbus_event,
+    )
+    bus.signal_subscribe(
+        MM_BUS, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        None, None, Gio.DBusSignalFlags.NONE, svc.on_dbus_event,
+    )
+    bus.signal_subscribe(
+        NM_BUS, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        NM_PATH, NM_IFACE, Gio.DBusSignalFlags.NONE, svc.on_nm_props_changed,
+    )
+    bus.signal_subscribe(
+        "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+        "/org/freedesktop/DBus", MM_BUS, Gio.DBusSignalFlags.NONE, svc.on_dbus_event,
+    )
+
+    svc.schedule_sync(500)
+    loop = GLib.MainLoop()
+
+    def quit_loop(*_):
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    try:
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_loop)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_loop)
+    except ImportError:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_loop)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_loop)
+
+    log("Started global Android-style auto-APN daemon")
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

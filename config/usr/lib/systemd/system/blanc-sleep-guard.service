@@ -1,0 +1,13 @@
+[Unit]
+Description=Motorola Razr Fold (blanc) smart auto-sleep guard (WoWLAN + USB/Wi-Fi data protection)
+After=systemd-logind.service NetworkManager.service blanc-hw-init.service
+Wants=systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/blanc-sleep-guard
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

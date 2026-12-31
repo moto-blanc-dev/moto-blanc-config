@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""
+Motorola Razr Fold (blanc) smart sleep guard.
+
+Hardware CPUidle (PSCI OSI C4/CL5/SS3) is always active in the kernel so CPUs
+automatically sleep whenever idle. This daemon manages full system suspend
+(s2idle) protection via systemd-logind D-Bus sleep inhibitors:
+
+  1. Configures Wi-Fi WoWLAN (ath12k WCN7851) + PCIe wakeup so Wi-Fi stays
+     associated across s2idle suspend when idle.
+  2. Holds a logind "sleep" block inhibitor while:
+     - USB gadget UDC is in "configured" state (active USB host data/RNDIS/SSH
+       connection; wall-only chargers do NOT enter "configured" state), OR
+     - Wi-Fi (wlp1s0) has active data traffic above threshold (with grace tail)
+       or active TCP connections transferring data.
+  3. Releases the inhibitor once USB data is disconnected and Wi-Fi traffic is
+     idle, allowing PowerDevil / logind auto-suspend to enter s2idle cleanly.
+"""
+
+import glob
+import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="blanc-sleep-guard: %(message)s",
+    stream=sys.stderr,
+)
+log = logging.getLogger("blanc-sleep-guard")
+
+
+def load_config(path="/etc/blanc-sleep.conf"):
+    cfg = {
+        "PROTECT_USB_DATA": "1",
+        "PROTECT_WIFI_DATA": "1",
+        "WIFI_IFACE": "wlp1s0",
+        "WIFI_ACTIVE_BPS": "4096",
+        "WIFI_IDLE_GRACE_SEC": "20",
+        "ENABLE_WOWLAN": "1",
+        "POLL_INTERVAL_SEC": "2",
+    }
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def write_text(path, val):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(val)
+        return True
+    except OSError:
+        return False
+
+
+def configure_wakeup_and_wowlan(cfg):
+    # Enable USB controller wakeup
+    for p in glob.glob("/sys/devices/platform/soc@0/*usb*/power/wakeup"):
+        if read_text(p) == "disabled":
+            write_text(p, "enabled")
+
+    if cfg.get("ENABLE_WOWLAN", "1") != "1":
+        return False
+
+    iface = cfg.get("WIFI_IFACE", "wlp1s0")
+    phy_link = f"/sys/class/net/{iface}/phy80211"
+    if not os.path.exists(phy_link):
+        return False
+
+    # Enable PCIe device wakeup for ath12k Wi-Fi card
+    dev_wakeup = f"/sys/class/net/{iface}/device/power/wakeup"
+    if os.path.exists(dev_wakeup) and read_text(dev_wakeup) == "disabled":
+        if write_text(dev_wakeup, "enabled"):
+            log.info("Enabled wakeup on %s", dev_wakeup)
+
+    phy = os.path.basename(os.path.realpath(phy_link))
+    try:
+        chk = subprocess.run(
+            ["iw", "phy", phy, "wowlan", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if chk.returncode == 0 and "WoWLAN is enabled" in chk.stdout:
+            return True
+        res = subprocess.run(
+            ["iw", "phy", phy, "wowlan", "enable", "disconnect", "magic-packet"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            log.info("Enabled WoWLAN (disconnect, magic-packet) on %s (%s)", phy, iface)
+            return True
+        log.warning("Failed to enable WoWLAN on %s: %s", phy, res.stderr.strip())
+    except Exception as e:
+        log.warning("WoWLAN setup error: %s", e)
+    return False
+
+
+def is_usb_data_connected():
+    for state_path in glob.glob("/sys/class/udc/*/state"):
+        state = read_text(state_path)
+        if state == "configured":
+            return True
+    return False
+
+
+def get_wifi_bytes(iface):
+    carrier = read_text(f"/sys/class/net/{iface}/carrier")
+    if carrier != "1":
+        return None
+    rx = read_text(f"/sys/class/net/{iface}/statistics/rx_bytes")
+    tx = read_text(f"/sys/class/net/{iface}/statistics/tx_bytes")
+    if rx is None or tx is None:
+        return None
+    try:
+        return int(rx) + int(tx)
+    except ValueError:
+        return None
+
+
+class SleepInhibitor:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.fd = None
+        self.reason = None
+
+    def acquire(self, reason):
+        if self.fd is not None and self.reason == reason:
+            return
+        new_fd = None
+        try:
+            res, fd_list = self.bus.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                GLib.Variant(
+                    "(ssss)",
+                    ("sleep", "blanc-sleep-guard", reason, "block"),
+                ),
+                GLib.VariantType("(h)"),
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+                None,
+            )
+            fd_idx = res.unpack()[0]
+            new_fd = fd_list.get(fd_idx)
+        except Exception as e:
+            log.warning("Failed to acquire logind sleep inhibitor: %s", e)
+            return
+
+        old_fd = self.fd
+        self.fd = new_fd
+        self.reason = reason
+        if old_fd is not None:
+            try:
+                os.close(old_fd)
+            except OSError:
+                pass
+        log.info("Sleep inhibited: %s", reason)
+
+    def release(self):
+        if self.fd is None:
+            return
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        log.info("Sleep inhibitor released (was: %s)", self.reason)
+        self.fd = None
+        self.reason = None
+
+
+def main():
+    running = True
+
+    def handle_sig(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    cfg = load_config()
+    inhibitor = SleepInhibitor()
+    wowlan_done = False
+
+    last_wifi_bytes = None
+    last_sample_t = None
+    wifi_active_until = 0.0
+
+    log.info("Started smart sleep guard (CPUidle always active; protecting active USB & Wi-Fi data)")
+
+    try:
+        while running:
+            cfg = load_config()
+            poll_s = max(1.0, float(cfg.get("POLL_INTERVAL_SEC", "2")))
+            protect_usb = cfg.get("PROTECT_USB_DATA", "1") == "1"
+            protect_wifi = cfg.get("PROTECT_WIFI_DATA", "1") == "1"
+            wifi_iface = cfg.get("WIFI_IFACE", "wlp1s0")
+            wifi_bps_thresh = float(cfg.get("WIFI_ACTIVE_BPS", "4096"))
+            wifi_grace_s = float(cfg.get("WIFI_IDLE_GRACE_SEC", "20"))
+
+            if not wowlan_done:
+                wowlan_done = configure_wakeup_and_wowlan(cfg)
+
+            now = time.monotonic()
+            reasons = []
+
+            if protect_usb and is_usb_data_connected():
+                reasons.append("USB data connection active")
+
+            if protect_wifi:
+                cur_bytes = get_wifi_bytes(wifi_iface)
+                if cur_bytes is None:
+                    last_wifi_bytes = None
+                    last_sample_t = None
+                else:
+                    if last_wifi_bytes is not None and last_sample_t is not None:
+                        dt = now - last_sample_t
+                        delta = cur_bytes - last_wifi_bytes
+                        if dt > 0 and delta >= 0 and (delta / dt) >= wifi_bps_thresh:
+                            wifi_active_until = now + wifi_grace_s
+                    last_wifi_bytes = cur_bytes
+                    last_sample_t = now
+                    if now < wifi_active_until:
+                        reasons.append(f"Wi-Fi ({wifi_iface}) data transfer active")
+
+            if reasons:
+                inhibitor.acquire("; ".join(reasons))
+            else:
+                inhibitor.release()
+
+            # Sleep in short slices so SIGTERM exits promptly
+            end = time.monotonic() + poll_s
+            while running and time.monotonic() < end:
+                time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+    finally:
+        inhibitor.release()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

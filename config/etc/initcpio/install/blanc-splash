@@ -1,0 +1,19 @@
+#!/bin/bash
+
+build() {
+    if [[ -x /usr/bin/blanc-splash && -f /usr/share/blanc/boot-logo.bmp ]]; then
+        add_binary /usr/bin/blanc-splash
+        add_file /usr/share/blanc/boot-logo.bmp
+        if [[ -f /usr/lib/systemd/system/blanc-splash.service ]]; then
+            add_systemd_unit blanc-splash.service
+            add_symlink /usr/lib/systemd/system/initrd.target.wants/blanc-splash.service \
+                /usr/lib/systemd/system/blanc-splash.service
+        fi
+    fi
+}
+
+help() {
+    cat <<HELPEOF
+Displays a fold-aware DRM boot logo on the active DSI panel during early boot.
+HELPEOF
+}

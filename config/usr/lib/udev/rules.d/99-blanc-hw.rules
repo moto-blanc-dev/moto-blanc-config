@@ -1,0 +1,19 @@
+# Outer 6.67" Goodix GT9916P (spi10 @ 888000) -> DSI-1 (1080x2520)
+ACTION=="add|change", SUBSYSTEM=="input", ENV{ID_PATH}=="platform-888000.spi-cs-0", ENV{WL_OUTPUT}="DSI-1"
+# Inner 8.09" Goodix GT9966 (spi4 @ a90000) -> DSI-2 (2484x2232 -> Rotated90 2232x2484)
+ACTION=="add|change", SUBSYSTEM=="input", ENV{ID_PATH}=="platform-a90000.spi-cs-0", ENV{WL_OUTPUT}="DSI-2"
+# Allow video group (video group / PowerDevil) to adjust both DSI backlights
+ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
+# Goodix fingerprint sensor (/dev/goodix_fp) and QTEE (/dev/tee*)
+KERNEL=="goodix_fp", SUBSYSTEM=="misc", GROUP="input", MODE="0660", TAG+="uaccess"
+KERNEL=="tee[0-9]*", SUBSYSTEM=="tee", GROUP="video", MODE="0660", TAG+="uaccess"
+# Camera subsystem (CAMSS, media, V4L2 subdevs, DMA-BUF heaps for libcamera Software ISP) and Iris VPU40 hardware codec
+SUBSYSTEM=="video4linux", GROUP="video", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="media", GROUP="video", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660", TAG+="uaccess"
+# Rear dual-tone camera flash LEDs (PM8550)
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*:flash-*", RUN+="/bin/sh -c 'chgrp video /sys/class/leds/%k/brightness /sys/class/leds/%k/flash_brightness /sys/class/leds/%k/flash_strobe /sys/class/leds/%k/flash_timeout 2>/dev/null; chmod g+w /sys/class/leds/%k/brightness /sys/class/leds/%k/flash_brightness /sys/class/leds/%k/flash_strobe /sys/class/leds/%k/flash_timeout 2>/dev/null'"
+# Relax UFS software clock-gating delay (default 150ms -> 2000ms) to avoid rapid
+# UFS <-> RPMh/ICC bandwidth-vote thrashing during bursty writes (e.g. pacman/ldconfig);
+# hardware UniPro auto-Hibern8 (150ms) still saves link power without RPMh traffic.
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="1d84000.ufs", TEST=="clkgate_delay_ms", ATTR{clkgate_delay_ms}="2000"

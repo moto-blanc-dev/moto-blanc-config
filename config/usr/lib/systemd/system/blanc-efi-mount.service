@@ -1,0 +1,17 @@
+[Unit]
+Description=Mount Motorola Razr Fold (blanc) super:esp logical partition at /efi
+DefaultDependencies=no
+Requires=dev-disk-by\x2dpartlabel-super.device
+After=dev-disk-by\x2dpartlabel-super.device systemd-remount-fs.service
+Before=local-fs.target umount.target
+Conflicts=umount.target
+ConditionPathIsMountPoint=!/efi
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/blanc-mount-esp /efi
+ExecStop=/usr/bin/blanc-mount-esp --umount /efi
+
+[Install]
+WantedBy=local-fs.target

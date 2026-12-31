@@ -1,0 +1,16 @@
+# mkinitcpio preset file for the 'linux-moto-blanc' package
+
+#ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux-moto-blanc"
+
+PRESETS=('default' 'fallback')
+
+#default_config="/etc/mkinitcpio.conf"
+default_image="/boot/initramfs-linux-moto-blanc.img"
+default_uki="/efi/EFI/Linux/arch-linux-moto-blanc.efi"
+#default_options=""
+
+#fallback_config="/etc/mkinitcpio.conf"
+fallback_image="/boot/initramfs-linux-moto-blanc-fallback.img"
+fallback_uki="/efi/EFI/Linux/arch-linux-moto-blanc-fallback.efi"
+fallback_options="-S autodetect"

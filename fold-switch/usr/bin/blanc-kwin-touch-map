@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Wait up to 20s for KWin InputDevice D-Bus interface to expose touch devices
+for _ in $(seq 1 40); do
+  DEVS="$(qdbus6 org.kde.KWin /org/kde/KWin/InputDevice org.kde.KWin.InputDeviceManager.ListTouch 2>/dev/null || true)"
+  if [ -n "$DEVS" ]; then
+    break
+  fi
+  sleep 0.5
+done
+
+[ -n "${DEVS:-}" ] || exit 0
+
+for ev in $DEVS; do
+  NAME="$(qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Get org.kde.KWin.InputDevice name 2>/dev/null || true)"
+  case "$NAME" in
+    *9916*)
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice outputName DSI-1 >/dev/null 2>&1 || true
+      ;;
+    *9966*)
+      qdbus6 org.kde.KWin "/org/kde/KWin/InputDevice/$ev" org.freedesktop.DBus.Properties.Set org.kde.KWin.InputDevice outputName DSI-2 >/dev/null 2>&1 || true
+      ;;
+  esac
+done

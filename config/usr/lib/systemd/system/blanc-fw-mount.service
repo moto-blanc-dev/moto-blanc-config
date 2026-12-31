@@ -1,0 +1,13 @@
+[Unit]
+Description=Mount Motorola Razr Fold (blanc) stock read-only firmware partitions (modem/bluetooth/dsp)
+DefaultDependencies=no
+After=systemd-udev-settle.service local-fs-pre.target
+Before=local-fs.target blanc-hw-init.service rmtfs.service hexagonrpcd-adsp-sensorspd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/blanc-mount-fw
+
+[Install]
+WantedBy=local-fs.target

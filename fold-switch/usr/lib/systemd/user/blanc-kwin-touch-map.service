@@ -1,0 +1,11 @@
+[Unit]
+Description=Bind Motorola Razr Fold dual Goodix touchscreens to DSI-1 and DSI-2 in KWin
+After=plasma-kwin_wayland.service
+PartOf=plasma-workspace.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/blanc-kwin-touch-map
+
+[Install]
+WantedBy=plasma-workspace.target

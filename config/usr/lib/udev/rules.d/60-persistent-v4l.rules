@@ -1,0 +1,28 @@
+# Shadow /usr/lib/udev/rules.d/60-persistent-v4l.rules on Motorola Razr Fold (blanc)
+# Preserves coldplug ACTION=="add" probing and all USB/CAMSS V4L2 rules, while skipping
+# redundant v4l_id re-probing of static Qualcomm Iris VPU40 M2M codec nodes (/dev/video15,
+# /dev/video16) on synthetic ACTION=="change" triggers (e.g. pacman's 35-systemd-udev-reload.hook).
+
+ACTION=="remove", GOTO="persistent_v4l_end"
+SUBSYSTEM!="video4linux", GOTO="persistent_v4l_end"
+ENV{MAJOR}=="", GOTO="persistent_v4l_end"
+
+# Preserve cached ID_V4L_* properties for qcom-iris on change events without waking VPU40/RPMh
+ACTION=="change", DRIVERS=="qcom-iris", IMPORT{db}="ID_V4L_VERSION", IMPORT{db}="ID_V4L_PRODUCT", IMPORT{db}="ID_V4L_CAPABILITIES", GOTO="persistent_v4l_after_id"
+IMPORT{program}="v4l_id $devnode"
+LABEL="persistent_v4l_after_id"
+
+SUBSYSTEMS=="usb", IMPORT{builtin}="usb_id"
+KERNEL=="video*", ENV{ID_SERIAL}=="?*", SYMLINK+="v4l/by-id/$env{ID_BUS}-$env{ID_SERIAL}-video-index$attr{index}"
+
+# check for valid "index" number
+TEST!="index", GOTO="persistent_v4l_end"
+ATTR{index}!="?*", GOTO="persistent_v4l_end"
+
+IMPORT{builtin}="path_id"
+KERNEL=="video*|vbi*", ENV{ID_PATH}=="?*",                   SYMLINK+="v4l/by-path/$env{ID_PATH}-video-index$attr{index}"
+KERNEL=="video*|vbi*", ENV{ID_PATH_WITH_USB_REVISION}=="?*", SYMLINK+="v4l/by-path/$env{ID_PATH_WITH_USB_REVISION}-video-index$attr{index}"
+KERNEL=="audio*",      ENV{ID_PATH}=="?*",                   SYMLINK+="v4l/by-path/$env{ID_PATH}-audio-index$attr{index}"
+KERNEL=="audio*",      ENV{ID_PATH_WITH_USB_REVISION}=="?*", SYMLINK+="v4l/by-path/$env{ID_PATH_WITH_USB_REVISION}-audio-index$attr{index}"
+
+LABEL="persistent_v4l_end"

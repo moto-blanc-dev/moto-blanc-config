@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SLOT="b"
+if command -v qbootctl >/dev/null 2>&1; then
+  S="$(qbootctl -c 2>/dev/null | sed -n 's/.*_\([ab]\).*/\1/p' | head -n1 || true)"
+  if [ "$S" = "a" ] || [ "$S" = "b" ]; then
+    SLOT="$S"
+  fi
+fi
+exec /usr/bin/rmtfs -r -P -s -S "$SLOT"

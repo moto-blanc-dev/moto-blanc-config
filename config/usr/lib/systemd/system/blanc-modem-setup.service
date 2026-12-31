@@ -1,0 +1,13 @@
+[Unit]
+Description=Motorola Blanc Qualcomm Modem UIM & RAT Setup
+After=rmtfs.service tqftpserv.service
+Wants=rmtfs.service tqftpserv.service
+Before=ModemManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/blanc-modem-setup
+
+[Install]
+WantedBy=multi-user.target

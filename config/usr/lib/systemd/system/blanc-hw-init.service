@@ -1,0 +1,13 @@
+[Unit]
+Description=Motorola Razr Fold (blanc) Firmware, ADSP/CDSP, Wi-Fi/IPA & Bluetooth Init
+After=local-fs.target blanc-fw-mount.service systemd-udevd.service
+Wants=blanc-fw-mount.service
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/blanc-hw-init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
